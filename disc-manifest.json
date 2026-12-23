@@ -1,0 +1,16 @@
+{
+  "title": "Assassin's Creed Revelations",
+  "title_id": "55530879",
+  "version": "0.0.0.2",
+  "discs": {
+    "1": {
+      "media_id": "52F94282",
+      "executables": {
+        "uplaybrowser.xex": "0483e9d88d30450b10317fa3d8264f57a4c9b2f9c89ae677bdaf47f8ba68d1e9",
+        "pr_scimitar_final_ltcg.xex": "c04eeb9c0c70dc092591ae5c450519bbef9234e4b294d9a8f19b915e930fd467",
+        "mp_scimitar_final_engine.xex": "dc2ec016bd0ca7cc5e59c5d15d16b23d8345ba23663c4ec194ab845b43c43d14",
+        "default.xex": "a657b41ec350f1b5c4e03609fe83cbf40b2c1de4cc912807f7445eb4bc1101fc"
+      }
+    }
+  }
+}

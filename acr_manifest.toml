@@ -1,0 +1,15 @@
+template_dir = "templates"
+
+[project]
+name = "acr"
+sdk_version = "0.13.1"
+game_root = "input"
+
+# Campaign on disc 55530879, media 52F94282, version 0.0.0.2.
+# Multiplayer, Penrose and Uplay each replace the title at 0x82000000.
+# They cannot be loaded as libraries alongside default.xex.
+[entrypoint]
+file_path = "input/default.xex"
+out_directory_path = "generated/default"
+setjmp_address = 0x83695E30
+longjmp_address = 0x836958D0
