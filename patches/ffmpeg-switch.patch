@@ -1,0 +1,14 @@
+diff --git a/config.h b/config.h
+index b6a504a887..04d0d95d79 100644
+--- a/config.h
++++ b/config.h
+@@ -10,6 +10,9 @@
+ #else
+ #include "config_macos_x86_64.h"
+ #endif
++#elif defined(__SWITCH__)
++
++#include "config_switch_aarch64.h"
+ #elif defined(__gnu_linux__)
+ #if defined(__aarch64__)
+ #include "config_linux_aarch64.h"

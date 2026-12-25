@@ -1,0 +1,2 @@
+https://github.com/KhronosGroup/SPIRV-Cross.git
+41c2648c7d1d45b9c97922af2f6ad75e26802c29

@@ -1,0 +1,477 @@
+diff --git a/src/codegen/phase_discover.cpp b/src/codegen/phase_discover.cpp
+index 1c73548..e7aee62 100644
+--- a/src/codegen/phase_discover.cpp
++++ b/src/codegen/phase_discover.cpp
+@@ -226,6 +226,118 @@ void discoverAllFunctions(CodegenContext& ctx) {
+     VTableScanner vtScanner(binary);
+     auto vtables = vtScanner.scan();
+ 
++    // AC1 advanced pointer diagnostics.
++    // Read-only: does not register new functions.
++    for (const auto& sec : binary.sections()) {
++      if (!sec.data || sec.executable)
++        continue;
++
++      if (sec.name != ".rdata" && sec.name != ".data")
++        continue;
++
++      auto read32 = [](const uint8_t* p) -> uint32_t {
++        return (uint32_t(p[0]) << 24) |
++               (uint32_t(p[1]) << 16) |
++               (uint32_t(p[2]) << 8) |
++                uint32_t(p[3]);
++      };
++
++      auto valid = [&](uint32_t addr) {
++        return !(addr & 3) &&
++               binary.isExecutable(addr) &&
++               !binary.isInImportExportRange(addr);
++      };
++
++      for (size_t off = 0; off + 4 <= sec.size; off += 4) {
++        uint32_t addr = read32(sec.data + off);
++
++        if (!valid(addr) || graph.isEntryPoint(addr))
++          continue;
++
++        bool inside =
++            graph.getFunctionContaining(addr) != nullptr;
++
++        bool prev = off >= 4 &&
++            valid(read32(sec.data + off - 4));
++
++        bool next = off + 8 <= sec.size &&
++            valid(read32(sec.data + off + 4));
++
++        bool pdata = ctx.scan.pdataSizes.contains(addr);
++
++        const auto* code = binary.findSection(addr);
++
++        if (!code || !code->data)
++          continue;
++
++        uint32_t pos = addr - code->baseAddress;
++
++        if (pos + 4 > code->size)
++          continue;
++
++        uint32_t first = read32(code->data + pos);
++
++        uint32_t before = pos >= 4
++            ? read32(code->data + pos - 4)
++            : 0;
++
++        REXCODEGEN_DEBUG(
++            "ADVSCAN 0x{:08X} ref=0x{:08X} "
++            "inside={} pdata={} prev={} next={} "
++            "first=0x{:08X} before=0x{:08X}",
++            addr,
++            sec.baseAddress + static_cast<uint32_t>(off),
++            inside, pdata, prev, next, first, before);
++      }
++    }
++
++
++
++
++    // THUNKSCAN: detect PPC virtual dispatch thunks.
++    size_t thunkCount = 0;
++
++    for (const auto& sec : binary.sections()) {
++      if (!sec.executable || !sec.data)
++        continue;
++
++      auto readThunkWord = [](const uint8_t* p) -> uint32_t {
++        return (uint32_t(p[0]) << 24) |
++               (uint32_t(p[1]) << 16) |
++               (uint32_t(p[2]) << 8) |
++               uint32_t(p[3]);
++      };
++
++      for (size_t off = 0; off + 16 <= sec.size; off += 4) {
++        uint32_t a = readThunkWord(sec.data + off);
++        uint32_t b = readThunkWord(sec.data + off + 4);
++        uint32_t c = readThunkWord(sec.data + off + 8);
++        uint32_t d = readThunkWord(sec.data + off + 12);
++
++        if (a != 0x81830000 ||
++            (b & 0xFFFF0000) != 0x816C0000 ||
++            c != 0x7D6903A6 ||
++            d != 0x4E800420)
++          continue;
++
++        uint32_t addr =
++            sec.baseAddress + static_cast<uint32_t>(off);
++
++        if (binary.isInImportExportRange(addr))
++          continue;
++
++        REXCODEGEN_DEBUG(
++            "THUNKSCAN 0x{:08X} slot={} entry={} inside={}",
++            addr, b & 0xFFFF,
++            graph.isEntryPoint(addr),
++            graph.getFunctionContaining(addr) != nullptr);
++
++        thunkCount++;
++      }
++    }
++
++    REXCODEGEN_DEBUG("THUNKSCAN TOTAL {}", thunkCount);
++
+     size_t newFunctions = 0;
+ 
+     for (const auto& vt : vtables) {
+diff --git a/src/codegen/vtable_scanner.cpp b/src/codegen/vtable_scanner.cpp
+index 25a3de4..66f6ee0 100644
+--- a/src/codegen/vtable_scanner.cpp
++++ b/src/codegen/vtable_scanner.cpp
+@@ -53,6 +53,45 @@ std::vector<VTableInfo> VTableScanner::scan() {
+     vtables.push_back(std::move(info));
+   }
+ 
++
++  // AC1 experimental raw pointer scanner.
++  // Diagnostic only: does not modify the function graph.
++  for (const auto& sec : binary_.sections()) {
++    if (sec.executable || !sec.data)
++      continue;
++
++    REXCODEGEN_DEBUG(
++        "RAWSCAN SECTION {} base=0x{:08X} size={}",
++        sec.name, sec.baseAddress, sec.size);
++
++    size_t count = 0;
++
++    for (size_t off = 0; off + 4 <= sec.size; off += 4) {
++      uint32_t addr =
++          load_and_swap<uint32_t>(sec.data + off);
++
++      if (addr & 3)
++        continue;
++
++      if (!binary_.isExecutable(addr))
++        continue;
++
++      if (binary_.isInImportExportRange(addr))
++        continue;
++
++      count++;
++
++      REXCODEGEN_DEBUG(
++          "RAWSCAN PTR 0x{:08X} -> 0x{:08X}",
++          sec.baseAddress + static_cast<uint32_t>(off),
++          addr);
++    }
++
++    REXCODEGEN_DEBUG(
++        "RAWSCAN TOTAL {} candidates={}",
++        sec.name, count);
++  }
++
+   return vtables;
+ }
+ 
+diff --git a/src/core/guest_memory_switch.cpp b/src/core/guest_memory_switch.cpp
+index 84347b6..3c7a7a3 100644
+--- a/src/core/guest_memory_switch.cpp
++++ b/src/core/guest_memory_switch.cpp
+@@ -1,3 +1,5 @@
++#include <memory>
++#include <cstdio>
+ /* See guest_memory_switch.h for the design and the reason behind each decision. */
+ 
+ #if defined(__SWITCH__)
+@@ -27,7 +29,35 @@ constexpr size_t AlignDown(size_t v, size_t a) { return v & ~(a - 1); }
+ constexpr size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+ 
+ /* A committed chunk: heap backing, its code alias (the shadow), and the span of the mapping it covers. */
++
++struct BackingPool {
++    void* backing = nullptr;
++    void* shadow = nullptr;
++    size_t length = 0;
++    size_t used = 0;
++
++    ~BackingPool() {
++        if (shadow) {
++            Result rc = svcUnmapProcessCodeMemory(
++                envGetOwnProcessHandle(),
++                reinterpret_cast<u64>(shadow),
++                reinterpret_cast<u64>(backing),
++                length);
++
++            if (R_FAILED(rc)) {
++                std::fprintf(stderr,
++                    "[AC1-POOL] UNMAP FAILED 0x%08X\n",
++                    unsigned(rc));
++                return;
++            }
++        }
++        free(backing);
++    }
++};
++
+ struct Chunk {
++    std::shared_ptr<BackingPool> pool;
++
+     size_t offset;      /* offset in the mapping */
+     size_t length;
+     void*  backing;     /* from the heap. Inaccessible after mapping it as code */
+@@ -94,6 +124,9 @@ struct State {
+     std::vector<View> views;
+     /* chunks sorted by offset: allows finding the one that covers an offset */
+     std::map<size_t, Chunk> chunks;
++    std::shared_ptr<BackingPool> active_pool;
++    size_t pools_created = 0;
++
+     /*
+      * Logical permissions per page of the window, keyed by offset from base.
+      * Only pages that are not REX_GM_WRITE are stored; REX_GM_WRITE is the common
+@@ -340,12 +373,14 @@ void UnmapChunkFromViews(State& s, const Chunk& c) {
+     }
+ }
+ 
++
+ void ReleaseChunk(const Chunk& c) {
+-    svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(c.shadow),
+-                              reinterpret_cast<u64>(c.backing), c.length);
+-    free(c.backing);
++    // BackingPool owns the mapping.
++    // Shared ownership keeps other chunks valid.
++    (void)c;
+ }
+ 
++
+ }  // namespace
+ 
+ extern "C" {
+@@ -379,6 +414,9 @@ void RexGmShutdown(void) {
+         ReleaseChunk(kv.second);
+     }
+     s.chunks.clear();
++    s.active_pool.reset();
++    s.pools_created = 0;
++
+     s.views.clear();
+     s.protection.clear();
+     s.committed = 0;
+@@ -498,47 +536,93 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
+         const size_t align = (tam >= kBlockSize && (cur & (kBlockSize - 1)) == 0)
+                                  ? kBlockSize : kPageSize;
+ 
+-        void* backing = memalign(align, tam);
+-        if (!backing) {
+-            s.last_result = REX_GM_ERR_NOMEM;
+-            return false;
+-        }
+-        memset(backing, 0, tam);
+ 
+-        virtmemLock();
+-        void* shadow = virtmemFindCodeMemory(tam, align);
+-        Result rc = shadow ? svcMapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
+-                                                     reinterpret_cast<u64>(backing), tam)
+-                           : 0;
+-        virtmemUnlock();
++        auto pool = s.active_pool;
+ 
+-        if (!shadow) {
+-            free(backing);
+-            s.last_result = REX_GM_ERR_NOCODEVA;
+-            return false;
+-        }
+-        if (R_FAILED(rc)) {
+-            free(backing);
+-            s.last_result = rc;
+-            return false;
+-        }
++        size_t pool_off = pool
++            ? AlignUp(pool->used, align)
++            : 0;
+ 
+-        /* The code alias starts without write access; it has to be opened. */
+-        rc = svcSetProcessMemoryPermission(Proc(), reinterpret_cast<u64>(shadow), tam, Perm_Rw);
+-        if (R_FAILED(rc)) {
+-            svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
+-                                      reinterpret_cast<u64>(backing), tam);
+-            free(backing);
+-            s.last_result = rc;
+-            return false;
++        if (!pool || pool_off > pool->length ||
++            tam > pool->length - pool_off) {
++
++            pool = std::make_shared<BackingPool>();
++
++            pool->length = AlignUp(tam, kBlockSize);
++            pool->backing = memalign(
++                kBlockSize, pool->length);
++
++            if (!pool->backing) {
++                s.last_result = REX_GM_ERR_NOMEM;
++                return false;
++            }
++
++            memset(pool->backing, 0, pool->length);
++
++            virtmemLock();
++
++            void* shadow = virtmemFindCodeMemory(
++                pool->length, kBlockSize);
++
++            Result rc = shadow
++                ? svcMapProcessCodeMemory(
++                    Proc(),
++                    reinterpret_cast<u64>(shadow),
++                    reinterpret_cast<u64>(pool->backing),
++                    pool->length)
++                : 0;
++
++            virtmemUnlock();
++
++            if (!shadow) {
++                s.last_result = REX_GM_ERR_NOCODEVA;
++                return false;
++            }
++
++            if (R_FAILED(rc)) {
++                std::fprintf(stderr,
++                    "[AC1-POOL] MAP FAILED rc=0x%08X pools=%zu chunks=%zu backing=%zu MB\n",
++                    unsigned(rc), s.pools_created,
++                    s.chunks.size(), s.committed >> 20);
++                std::fflush(stderr);
++                s.last_result = rc;
++                return false;
++            }
++
++            pool->shadow = shadow;
++
++            rc = svcSetProcessMemoryPermission(
++                Proc(),
++                reinterpret_cast<u64>(shadow),
++                pool->length, Perm_Rw);
++
++            if (R_FAILED(rc)) {
++                s.last_result = rc;
++                return false;
++            }
++
++            ++s.pools_created;
++            s.active_pool = pool;
++            pool_off = 0;
++
++            if (s.pools_created % 16 == 0) {
++                std::fprintf(stderr,
++                    "[AC1-POOL] pools=%zu chunks=%zu backing=%zu MB\n",
++                    s.pools_created,
++                    s.chunks.size(), s.committed >> 20);
++                std::fflush(stderr);
++            }
+         }
+ 
+-        /*
+-         * Not mapped into the views: each view gets it on first access
+-         * (RexGmFaultIn). Mapping it into all five 360 views multiplies by five the
+-         * use of the process limit on mappable memory.
+-         */
+-        const Chunk c{cur, tam, backing, shadow};
++        void* backing =
++            static_cast<uint8_t*>(pool->backing) + pool_off;
++
++        void* shadow =
++            static_cast<uint8_t*>(pool->shadow) + pool_off;
++
++        pool->used = pool_off + tam;
++
++        const Chunk c{pool, cur, tam, backing, shadow};
+         s.chunks[cur] = c;
+         s.committed += tam;
+ 
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index bef958b..0fe5146 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // nfsmw - deko3d renderer: each draw of the ring. See nfsmw_dk_render.h.
+ //
+ // The decisions are the Vulkan backend's (nfsmw_nativo_dibujos.cpp, Dibujar), ported as they are and in the same
+@@ -1112,6 +1113,30 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+   char nombre[64];
+   std::snprintf(nombre, sizeof(nombre), "%s n%u %08X %08X", entrada.vertices ? "VS" : "PS", entrada.numero, espec,
+                 variante);
++
++  auto ac1_dump = [&](const std::string& glsl) {
++    if (glsl.empty()) return;
++
++    char path[256];
++    std::snprintf(
++        path, sizeof(path),
++        "sdmc:/switch/ac1/shader_dump/%s_%016llX_%08X_%08X.glsl",
++        entrada.vertices ? "vert" : "frag",
++        static_cast<unsigned long long>(clave_cache.huella),
++        clave_cache.especializacion,
++        clave_cache.variante);
++
++    if (FILE* f = std::fopen(path, "rb")) {
++      std::fclose(f);
++      return;
++    }
++
++    if (FILE* f = std::fopen(path, "wb")) {
++      std::fwrite(glsl.data(), 1, glsl.size(), f);
++      std::fclose(f);
++    }
++  };
++
+   auto cargar = [&](const std::vector<uint8_t>& dksh) -> const DkShader* {
+     auto shader = std::make_unique<DkShader>();
+     if (!nucleo_.CargarShader(*shader, dksh, nombre)) {
+@@ -1212,6 +1237,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+         DeclararZTemprana(g.glsl);
+       }
+       std::weak_ptr<Bandeja> bandeja = bandeja_;
++      /* AC1 shader dump disabled */
+       compilador_.Encolar(entrada.vertices, std::move(g.glsl), [bandeja, clave_cache](deko::Compilador::Resultado r) {
+         if (const auto b = bandeja.lock()) {
+           std::lock_guard<std::mutex> cerrojo(b->candado);
+@@ -1236,6 +1262,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+   if (!entrada.vertices && (variante_ps & kVarianteZTemprana)) {
+     DeclararZTemprana(g.glsl);
+   }
++  /* AC1 shader dump disabled */
+   const deko::Compilador::Resultado r = compilador_.Compilar(entrada.vertices, g.glsl);
+   if (!r.ok) {
+     REXLOG_ERROR("[deko3d] {}: uam no lo compila: {}", nombre, r.log);
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 0892df9..369eea4 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -554,7 +554,22 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   const uint64_t zancada_cara =
+       (uint64_t((pitch_bloques + 31) & ~uint32_t(31)) * tf.bytes * ((bloques_y + 31) & ~uint32_t(31)) + 4095) &
+       ~uint64_t(4095);
+-  const uint32_t claves[5] = {f[0] & 0xFFC003FC, f[1], f[2], (f[4] >> 2) & 0xFF, (f[5] >> 9) | (apilada ? 1u << 31 : 0u)};
++  static const bool cache_mipmaps =
++      REXCVAR_GET(nfsmw_nativo_mipmaps);
++
++  const uint32_t mip_key =
++      cache_mipmaps ? ((f[4] >> 2) & 0xFF) : 0u;
++
++  const uint32_t layout_key =
++      cache_mipmaps ? (f[5] >> 9) : ((f[5] >> 9) & 0x3u);
++
++  const uint32_t claves[5] = {
++      f[0] & 0xFFC003FC,
++      f[1],
++      f[2],
++      mip_key,
++      layout_key | (apilada ? 1u << 31 : 0u)
++  };
+   const uint64_t clave = XXH3_64bits(claves, sizeof(claves));
+ 
+   // Mip levels with the rules of GetSubresourcesFromFetchConstant: no mip address, no mips; the maximum clamped to the
+diff --git a/thirdparty/FFmpeg b/thirdparty/FFmpeg
+--- a/thirdparty/FFmpeg
++++ b/thirdparty/FFmpeg
+@@ -1 +1 @@
+-Subproject commit 0604b464c7cb4ebc94940cf1f324a3b26b87717c
++Subproject commit 0604b464c7cb4ebc94940cf1f324a3b26b87717c-dirty
