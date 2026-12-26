@@ -40,10 +40,17 @@ endif()
 if(REXGLUE_PLATFORM_SWITCH)
     rexglue_switch_add_deko3d(ac1)
 
+    set(AC1_NRO_ICON_ARGS "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/branding/icon.jpg")
+        set(AC1_NRO_ICON_ARGS
+            ICON "${CMAKE_CURRENT_SOURCE_DIR}/branding/icon.jpg")
+    endif()
+
     rexglue_switch_add_nro(ac1
-        NAME "Assassin's Creed"
+        NAME "AC1-NX"
         AUTHOR "themperr0r"
-        VERSION "0.1.0")
+        VERSION "0.1.1"
+        ${AC1_NRO_ICON_ARGS})
 endif()
 
 if(REXGLUE_PLATFORM_SWITCH)

@@ -43,3 +43,28 @@ Original game assets are not included.
 
 Unofficial experimental project.
 Not affiliated with Ubisoft or Nintendo.
+
+## Development milestone — 2026-12-27
+
+Runtime and renderer improvements:
+
+- R8 resolve format support.
+- Improved color/depth resolve selection.
+- APC ownership and asynchronous completion fixes.
+- Improved indirect dispatch diagnostics.
+- Hardware synchronization profiling.
+- Reduced progressive performance degradation in tested sessions.
+
+Hardware baseline:
+
+- Nintendo Switch OLED, handheld, stock clocks.
+- Approximately 4-5 FPS during tested gameplay.
+- Synchronization profiling identified approximately
+  4.6 million critical-section spin attempts per second.
+- Save/Continue crashes remain unresolved.
+
+The project remains an experimental early alpha.
+Performance and compatibility are not guaranteed.
+
+Game data, generated game code and compiled game
+binaries are excluded from the public source distribution.

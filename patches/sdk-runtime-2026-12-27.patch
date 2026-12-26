@@ -1,0 +1,1151 @@
+diff --git a/include/rex/system/function_dispatcher.h b/include/rex/system/function_dispatcher.h
+index 916f3d6..411e39e 100644
+--- a/include/rex/system/function_dispatcher.h
++++ b/include/rex/system/function_dispatcher.h
+@@ -113,6 +113,8 @@ class FunctionDispatcher : public IModuleRegistrar {
+   std::optional<std::pair<uint32_t, uint32_t>> UnregisterModule(const std::string& module_id);
+ 
+  private:
++  friend ::PPCFunc* ResolveIndirectFunction(uint32_t guest_address);
++
+   bool Execute(ThreadState* thread_state, uint32_t address);
+ 
+   struct ModuleTableInfo {
+diff --git a/include/rex/ui/deko3d/nucleo.h b/include/rex/ui/deko3d/nucleo.h
+index 5310206..bccdd57 100644
+--- a/include/rex/ui/deko3d/nucleo.h
++++ b/include/rex/ui/deko3d/nucleo.h
+@@ -217,6 +217,15 @@ class Nucleo {
+   DkGpuAddr ConsultasGpu() const { return consultas_gpu_; }
+ 
+   EstadisticasNucleo TomarEstadisticas();
++  // Sample on the recording thread only, without polling or waiting for fences.
++  std::pair<uint64_t, uint64_t> PendingImageBlocks() const {
++    uint64_t count = 0, bytes = 0;
++    for (const auto& slot : ranuras_) {
++      count += slot.por_liberar.size();
++      for (const auto& block : slot.por_liberar) bytes += block.bytes;
++    }
++    return {count, bytes};
++  }
+ 
+   // Called by deko3d's command buffers when they run out of memory (dkCmdBufMaker::cbAddMem).
+   void MasMemoriaDeComandos(DkCmdBuf cual, size_t minimo);
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index f661cb6..713a989 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -271,7 +271,7 @@ class RenderDk final : public DestinosNativos {
+   // The resolved texture at that address, if one exists and has content.
+   const ImagenDk* TexturaResuelta(uint32_t direccion);
+   // The one of that size when several were resolved to the address (resueltas_otras_), else as above.
+-  const ImagenDk* TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto);
++  const ImagenDk* TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto, uint32_t formato_fetch);
+   struct Resuelta {
+     ImagenDk imagen;
+     uint32_t formato_guest = 0;
+@@ -280,7 +280,7 @@ class RenderDk final : public DestinosNativos {
+   Resuelta* ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato, bool intercambio_rb,
+                             bool profundidad);
+   Resuelta* BandaDe(uint32_t& base, uint32_t ancho, uint32_t alto_destino, uint32_t pitch, bool profundidad,
+-                    uint32_t& filas);
++                    uint32_t& filas, bool r8 = false);
+   bool CrearImagen(ImagenDk& imagen, DkImageType tipo, DkImageFormat formato, uint32_t ancho, uint32_t alto,
+                    uint32_t capas, uint32_t niveles, uint32_t flags, const char* que,
+                    DkMsMode muestras = DkMsMode_1x);
+@@ -389,7 +389,7 @@ class RenderDk final : public DestinosNativos {
+     uint32_t ancho = 0, alto = 0;
+     uint32_t pitch = 0, alto_destino = 0;  // RB_COPY_DEST_PITCH
+     uint32_t info = 0;                     // RB_COPY_DEST_INFO
+-    uint32_t bytes_texel = 4;              // 4: RGBA8; 8: RGBA16F (16_16_16_16_FLOAT, Halo 3's exposure)
++    uint32_t bytes_texel = 4;              // 1: R8; 4: RGBA8; 8: RGBA16F (16_16_16_16_FLOAT, Halo 3's exposure)
+   };
+   struct LecturasRanura {
+     std::vector<LecturaDk> pendientes;
+@@ -594,14 +594,16 @@ class RenderDk final : public DestinosNativos {
+   // Halo 3 resolves the 1152x640 scene and a 288x160 downscale to the same address every frame, and both are
+   // sampled. Swapped back into resueltas_ when that size is resolved again, so neither is recreated every frame.
+   std::unordered_map<uint64_t, Resuelta> resueltas_otras_;
+-  static uint64_t ClaveOtra(uint32_t base, uint32_t ancho, uint32_t alto, bool profundidad) {
+-    return uint64_t(base) | uint64_t(ancho & 0x3FFF) << 32 | uint64_t(alto & 0x3FFF) << 46 | uint64_t(profundidad) << 60;
++  static uint64_t ClaveOtra(uint32_t base, uint32_t ancho, uint32_t alto, bool profundidad, bool r8) {
++    return uint64_t(base) | uint64_t(ancho & 0x3FFF) << 32 | uint64_t(alto & 0x3FFF) << 46 | uint64_t(profundidad) << 60 | uint64_t(r8) << 61;
+   }
+   // Read-backs: kBytesLecturaRanura per work slot in one CPU-cached, GPU-uncached block
+   std::vector<LecturasRanura> lecturas_;
+   DkMemBlock lectura_bloque_ = nullptr;
+   uint8_t* lectura_cpu_ = nullptr;
+   DkGpuAddr lectura_gpu_ = 0;
++  uint64_t readback_record_ns_ = 0, readback_write_ns_ = 0, r8_requests_ = 0, r8_unsupported_ = 0;
++  uint32_t r8_info_ = 0;
+   uint64_t lecturas_hechas_ = 0, lecturas_escritas_ = 0, lecturas_sin_sitio_ = 0;
+   uint64_t siguiente_aviso_exposicion_ = 0;
+   uint32_t escribir_vista_exposicion_ = 0;  // [vistas] diagnostic: the address to compare through the CPU's views
+diff --git a/src/core/guest_memory_switch.cpp b/src/core/guest_memory_switch.cpp
+index 84347b6..3c7a7a3 100644
+--- a/src/core/guest_memory_switch.cpp
++++ b/src/core/guest_memory_switch.cpp
+@@ -1,3 +1,5 @@
++#include <memory>
++#include <cstdio>
+ /* See guest_memory_switch.h for the design and the reason behind each decision. */
+ 
+ #if defined(__SWITCH__)
+@@ -27,7 +29,35 @@ constexpr size_t AlignDown(size_t v, size_t a) { return v & ~(a - 1); }
+ constexpr size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+ 
+ /* A committed chunk: heap backing, its code alias (the shadow), and the span of the mapping it covers. */
++
++struct BackingPool {
++    void* backing = nullptr;
++    void* shadow = nullptr;
++    size_t length = 0;
++    size_t used = 0;
++
++    ~BackingPool() {
++        if (shadow) {
++            Result rc = svcUnmapProcessCodeMemory(
++                envGetOwnProcessHandle(),
++                reinterpret_cast<u64>(shadow),
++                reinterpret_cast<u64>(backing),
++                length);
++
++            if (R_FAILED(rc)) {
++                std::fprintf(stderr,
++                    "[AC1-POOL] UNMAP FAILED 0x%08X\n",
++                    unsigned(rc));
++                return;
++            }
++        }
++        free(backing);
++    }
++};
++
+ struct Chunk {
++    std::shared_ptr<BackingPool> pool;
++
+     size_t offset;      /* offset in the mapping */
+     size_t length;
+     void*  backing;     /* from the heap. Inaccessible after mapping it as code */
+@@ -94,6 +124,9 @@ struct State {
+     std::vector<View> views;
+     /* chunks sorted by offset: allows finding the one that covers an offset */
+     std::map<size_t, Chunk> chunks;
++    std::shared_ptr<BackingPool> active_pool;
++    size_t pools_created = 0;
++
+     /*
+      * Logical permissions per page of the window, keyed by offset from base.
+      * Only pages that are not REX_GM_WRITE are stored; REX_GM_WRITE is the common
+@@ -340,12 +373,14 @@ void UnmapChunkFromViews(State& s, const Chunk& c) {
+     }
+ }
+ 
++
+ void ReleaseChunk(const Chunk& c) {
+-    svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(c.shadow),
+-                              reinterpret_cast<u64>(c.backing), c.length);
+-    free(c.backing);
++    // BackingPool owns the mapping.
++    // Shared ownership keeps other chunks valid.
++    (void)c;
+ }
+ 
++
+ }  // namespace
+ 
+ extern "C" {
+@@ -379,6 +414,9 @@ void RexGmShutdown(void) {
+         ReleaseChunk(kv.second);
+     }
+     s.chunks.clear();
++    s.active_pool.reset();
++    s.pools_created = 0;
++
+     s.views.clear();
+     s.protection.clear();
+     s.committed = 0;
+@@ -498,47 +536,93 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
+         const size_t align = (tam >= kBlockSize && (cur & (kBlockSize - 1)) == 0)
+                                  ? kBlockSize : kPageSize;
+ 
+-        void* backing = memalign(align, tam);
+-        if (!backing) {
+-            s.last_result = REX_GM_ERR_NOMEM;
+-            return false;
+-        }
+-        memset(backing, 0, tam);
+ 
+-        virtmemLock();
+-        void* shadow = virtmemFindCodeMemory(tam, align);
+-        Result rc = shadow ? svcMapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
+-                                                     reinterpret_cast<u64>(backing), tam)
+-                           : 0;
+-        virtmemUnlock();
++        auto pool = s.active_pool;
+ 
+-        if (!shadow) {
+-            free(backing);
+-            s.last_result = REX_GM_ERR_NOCODEVA;
+-            return false;
+-        }
+-        if (R_FAILED(rc)) {
+-            free(backing);
+-            s.last_result = rc;
+-            return false;
+-        }
++        size_t pool_off = pool
++            ? AlignUp(pool->used, align)
++            : 0;
+ 
+-        /* The code alias starts without write access; it has to be opened. */
+-        rc = svcSetProcessMemoryPermission(Proc(), reinterpret_cast<u64>(shadow), tam, Perm_Rw);
+-        if (R_FAILED(rc)) {
+-            svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
+-                                      reinterpret_cast<u64>(backing), tam);
+-            free(backing);
+-            s.last_result = rc;
+-            return false;
++        if (!pool || pool_off > pool->length ||
++            tam > pool->length - pool_off) {
++
++            pool = std::make_shared<BackingPool>();
++
++            pool->length = AlignUp(tam, kBlockSize);
++            pool->backing = memalign(
++                kBlockSize, pool->length);
++
++            if (!pool->backing) {
++                s.last_result = REX_GM_ERR_NOMEM;
++                return false;
++            }
++
++            memset(pool->backing, 0, pool->length);
++
++            virtmemLock();
++
++            void* shadow = virtmemFindCodeMemory(
++                pool->length, kBlockSize);
++
++            Result rc = shadow
++                ? svcMapProcessCodeMemory(
++                    Proc(),
++                    reinterpret_cast<u64>(shadow),
++                    reinterpret_cast<u64>(pool->backing),
++                    pool->length)
++                : 0;
++
++            virtmemUnlock();
++
++            if (!shadow) {
++                s.last_result = REX_GM_ERR_NOCODEVA;
++                return false;
++            }
++
++            if (R_FAILED(rc)) {
++                std::fprintf(stderr,
++                    "[AC1-POOL] MAP FAILED rc=0x%08X pools=%zu chunks=%zu backing=%zu MB\n",
++                    unsigned(rc), s.pools_created,
++                    s.chunks.size(), s.committed >> 20);
++                std::fflush(stderr);
++                s.last_result = rc;
++                return false;
++            }
++
++            pool->shadow = shadow;
++
++            rc = svcSetProcessMemoryPermission(
++                Proc(),
++                reinterpret_cast<u64>(shadow),
++                pool->length, Perm_Rw);
++
++            if (R_FAILED(rc)) {
++                s.last_result = rc;
++                return false;
++            }
++
++            ++s.pools_created;
++            s.active_pool = pool;
++            pool_off = 0;
++
++            if (s.pools_created % 16 == 0) {
++                std::fprintf(stderr,
++                    "[AC1-POOL] pools=%zu chunks=%zu backing=%zu MB\n",
++                    s.pools_created,
++                    s.chunks.size(), s.committed >> 20);
++                std::fflush(stderr);
++            }
+         }
+ 
+-        /*
+-         * Not mapped into the views: each view gets it on first access
+-         * (RexGmFaultIn). Mapping it into all five 360 views multiplies by five the
+-         * use of the process limit on mappable memory.
+-         */
+-        const Chunk c{cur, tam, backing, shadow};
++        void* backing =
++            static_cast<uint8_t*>(pool->backing) + pool_off;
++
++        void* shadow =
++            static_cast<uint8_t*>(pool->shadow) + pool_off;
++
++        pool->used = pool_off + tam;
++
++        const Chunk c{pool, cur, tam, backing, shadow};
+         s.chunks[cur] = c;
+         s.committed += tam;
+ 
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 5d26022..709f811 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -6,6 +6,7 @@
+  * @license     BSD 3-Clause License
+  */
+ 
++#include <rex/thread/switch_sync_profile.h>
+ #include <rex/platform.h>
+ #include <rex/thread.h>
+ 
+@@ -343,6 +344,9 @@ class PosixConditionBase {
+     if (predicate()) {
+       executed = true;
+     } else {
++#if defined(__SWITCH__)
++      const auto blocked_start = armGetSystemTick();
++#endif
+       if (timeout == std::chrono::milliseconds::max()) {
+         cond_.wait(lock, predicate);
+         executed = true;  // Did not time out;
+@@ -354,6 +358,10 @@ class PosixConditionBase {
+         executed = cond_.wait_for(lock, timeout, predicate);
+ #endif
+       }
++#if defined(__SWITCH__)
++      sync_profile::add(sync_profile::Blocks);
++      sync_profile::add(sync_profile::BlockTicks, armGetSystemTick() - blocked_start);
++#endif
+     }
+     if (executed) {
+       post_execution();
+@@ -373,6 +381,9 @@ class PosixConditionBase {
+       return std::make_pair(result, 0);
+     }
+ 
++#if defined(__SWITCH__)
++    const auto poll_start = wait_all ? 0 : armGetSystemTick();
++#endif
+     auto start_time = std::chrono::steady_clock::now();
+     auto end_time = (timeout == std::chrono::milliseconds::max())
+                         ? std::chrono::steady_clock::time_point::max()
+@@ -382,6 +393,9 @@ class PosixConditionBase {
+     std::vector<std::unique_lock<std::mutex>> locks;
+     locks.reserve(handles.size());
+     while (true) {
++#if defined(__SWITCH__)
++      if (!wait_all) sync_profile::add(sync_profile::Polls);
++#endif
+       size_t first_signaled = std::numeric_limits<size_t>::max();
+       bool condition_met = false;
+       bool all_locked = true;
+@@ -460,6 +474,17 @@ class PosixConditionBase {
+             handles[i]->post_execution();
+           }
+         } else {
++#if defined(__SWITCH__)
++          // Only events expose a signal edge. Ignore pre-signaled handles.
++          const auto edge = handles[first_signaled]->event_tick_;
++          if (edge > poll_start) {
++            const auto detected = armGetSystemTick();
++            if (detected >= edge) {
++              sync_profile::add(sync_profile::EventWakes);
++              sync_profile::add(sync_profile::WakeTicks, detected - edge);
++            }
++          }
++#endif
+           handles[first_signaled]->post_execution();
+         }
+         return std::make_pair(WaitResult::kSuccess, first_signaled);
+@@ -493,6 +518,9 @@ class PosixConditionBase {
+  protected:
+   inline virtual bool signaled() const = 0;
+   inline virtual void post_execution() = 0;
++#if defined(__SWITCH__)
++  uint64_t event_tick_ = 0;  // Protected by the existing condition mutex.
++#endif
+   std::condition_variable cond_;
+   std::mutex mutex_;
+ };
+@@ -513,6 +541,9 @@ class PosixCondition<Event> : public PosixConditionBase {
+ 
+   bool Signal() override {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
++#if defined(__SWITCH__)
++    if (!signal_) event_tick_ = armGetSystemTick();
++#endif
+     signal_ = true;
+     cond_.notify_all();
+     return true;
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+index 8b862fc..ad5134a 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -15,6 +15,7 @@
+ #include <algorithm>
+ #include <string>
+ 
++#include <rex/thread/switch_sync_profile.h>
+ #include <rex/chrono/chrono_steady_cast.h>
+ #include <rex/kernel/xboxkrnl/private.h>
+ #include <rex/kernel/xboxkrnl/rtl.h>
+@@ -388,15 +389,24 @@ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+   }
+ 
+   // Spin loop
++#if defined(__SWITCH__)
++  const uint32_t initial_spins = spin_count;
++#endif
+   while (spin_count--) {
+     if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
+       // Acquired.
+       cs->owning_thread = cur_thread;
+       cs->recursion_count = 1;
++#if defined(__SWITCH__)
++      rex::sync_profile::spins(initial_spins - spin_count, initial_spins - spin_count - 1);
++#endif
+       return;
+     }
+   }
+ 
++#if defined(__SWITCH__)
++  rex::sync_profile::spins(initial_spins, initial_spins);
++#endif
+   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
+     // Create a full waiter.
+     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs.host_address()), 8, 0, 0, nullptr);
+diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+index bd43109..9e03402 100644
+--- a/src/system/function_dispatcher.cpp
++++ b/src/system/function_dispatcher.cpp
+@@ -35,13 +35,15 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
+ }  // namespace
+ 
+ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
+-  REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
+-            ctx.last_indirect_target);
++  REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}"
++            " (tracked) LR={:016X} CTR={:016X} r1={:016X}",
++            ctx.last_indirect_target, ctx.lr, ctx.ctr.u64, ctx.r1.u64);
+ }
+ 
+ PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {
+   FunctionDispatcher* dispatcher = GetBoundFunctionDispatcher();
+   if (!dispatcher) {
++    REXLOG_ERROR("Indirect miss requested={:08X} no bound dispatcher", guest_address);
+     return &InvalidFunctionTrap;
+   }
+ 
+@@ -49,6 +51,37 @@ PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {
+     return func;
+   }
+ 
++  // Failure-only snapshot. Registration may have changed since GetFunction.
++  FunctionDispatcher::ModuleTableInfo module{};
++  size_t entries, modules;
++  const char* state;
++  bool matched = false;
++  {
++    std::lock_guard<std::recursive_mutex> lock(dispatcher->dispatch_mutex_);
++    const auto& table = dispatcher->function_table_;
++    const auto it = table.find(guest_address);
++    state = it == table.end() ? "absent" : (it->second ? "present-now" : "null");
++    entries = table.size();
++    modules = dispatcher->module_tables_.size();
++    for (const auto& m : dispatcher->module_tables_) {
++      if (m.code_base == dispatcher->entrypoint_code_base_) module = m;
++      if (guest_address >= m.code_base && guest_address < m.thunk_limit) {
++        module = m;
++        matched = true;
++        break;
++      }
++    }
++  }
++  uintptr_t caller = 0;
++#if defined(__GNUC__) || defined(__clang__)
++  caller = reinterpret_cast<uintptr_t>(__builtin_extract_return_addr(__builtin_return_address(0)));
++#endif
++  REXLOG_ERROR("Indirect miss requested={:08X} host_return={:X} exact_now={} entries={} "
++               "modules={} bounds={} image=[{:08X},{:08X}) code=[{:08X},{:08X}) thunk_end={:08X}",
++               guest_address, caller, state, entries, modules,
++               matched ? "matching" : (module.code_base ? "entrypoint-only" : "none"),
++               module.image_base, uint64_t(module.image_base) + module.image_size,
++               module.code_base, uint64_t(module.code_base) + module.code_size, module.thunk_limit);
+   return &InvalidFunctionTrap;
+ }
+ 
+diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+index 697399c..d36dfa7 100644
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -1138,25 +1138,28 @@ void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {
+ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
+                                        uint32_t extended_error, uint32_t length) {
+   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
+-  XOverlappedSetResult(ptr, result);
+-  XOverlappedSetExtendedError(ptr, extended_error);
+-  XOverlappedSetLength(ptr, length);
+-  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
++  // A waiter can reuse the record and close handles as soon as it sees
++  // completion. Retain both targets before publishing the result.
++  const X_HANDLE event_handle = XOverlappedGetEvent(ptr);
++  const uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
++  object_ref<XEvent> ev;
++  object_ref<XThread> thread;
+   if (event_handle) {
+-    auto ev = object_table()->LookupObject<XEvent>(event_handle);
++    ev = object_table()->LookupObject<XEvent>(event_handle);
+     assert_not_null(ev);
+-    if (ev) {
+-      ev->Set(0, false);
+-    }
+   }
+-  if (XOverlappedGetCompletionRoutine(ptr)) {
+-    X_HANDLE thread_handle = XOverlappedGetContext(ptr);
+-    auto thread = object_table()->LookupObject<XThread>(thread_handle);
+-    if (thread) {
+-      // Queue APC on the thread that requested the overlapped operation.
+-      uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
+-      thread->EnqueueApc(routine, result, length, overlapped_ptr);
+-    }
++  if (routine) {
++    thread = object_table()->LookupObject<XThread>(XOverlappedGetContext(ptr));
++  }
++
++  XOverlappedSetExtendedError(ptr, extended_error);
++  XOverlappedSetLength(ptr, length);
++  XOverlappedSetResult(ptr, result);
++  if (ev) {
++    ev->Set(0, false);
++  }
++  if (thread) {
++    thread->EnqueueApc(routine, result, length, overlapped_ptr);
+   }
+ }
+ 
+diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
+index d358f39..ce140c2 100644
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <vector>
+ 
++#include <rex/thread/switch_sync_profile.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/stream.h>
+ #include <rex/system/kernel_state.h>
+@@ -380,7 +381,13 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
+   // We identify this by setting wait_list_flink to a magic value. When set,
+   // wait_list_blink will hold a handle to our object.
+ 
++#if defined(__SWITCH__)
++  const auto lookup_start = armGetSystemTick();
++#endif
+   auto global_lock = rex::thread::global_critical_region::AcquireDirect();
++#if defined(__SWITCH__)
++  const auto acquire_ticks = armGetSystemTick() - lookup_start;
++#endif
+ 
+   auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+ 
+@@ -388,6 +395,18 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
+     as_type = header->type;
+   }
+ 
++#if defined(__SWITCH__)
++  if (as_type == 0 || as_type == 1) {
++    namespace sp = rex::sync_profile;
++    sp::add(sp::Lookup);
++    sp::add(sp::AcquireTicks, acquire_ticks);
++    // Slow acquisition is a contention proxy, not proof of a blocked thread.
++    if (acquire_ticks >= armGetSystemTickFreq() / 100000) {
++      sp::add(sp::Slow);
++      sp::add(sp::SlowTicks, acquire_ticks);
++    }
++  }
++#endif
+   if (header->wait_list_flink == kXObjSignature) {
+     // Already initialized.
+     // TODO: assert if the type of the object != as_type
+diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
+index af02bc0..fcaa438 100644
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -771,7 +771,9 @@ void XThread::DeliverAPCs() {
+     PERF_counter_inc(kApcQueueDepth);
+     XAPC* apc = user_apc_queue.HeadObject(mem);
+     uint32_t apc_ptr = mem->HostToGuestVirtual(apc);
+-    bool needs_freeing = apc->kernel_routine != XAPC::kDummyKernelRoutine;
++    // Only the SDK's dummy-kernel APCs own a system heap allocation.
++    // A caller's kernel routine may release or requeue its APC.
++    const bool sdk_owned = apc->kernel_routine == XAPC::kDummyKernelRoutine;
+ 
+     util::XeRemoveEntryList(&apc->list_entry, mem);
+     apc->enqueued = 0;
+@@ -784,7 +786,7 @@ void XThread::DeliverAPCs() {
+     memory::store_and_swap<uint32_t>(scratch_ptr + 8, apc->arg1);
+     memory::store_and_swap<uint32_t>(scratch_ptr + 12, apc->arg2);
+ 
+-    if (apc->kernel_routine != XAPC::kDummyKernelRoutine) {
++    if (!sdk_owned) {
+       if (dispatcher->GetFunction(apc->kernel_routine)) {
+         uint64_t kernel_args[] = {apc_ptr, scratch_address_ + 0, scratch_address_ + 4,
+                                   scratch_address_ + 8, scratch_address_ + 12};
+@@ -795,7 +797,6 @@ void XThread::DeliverAPCs() {
+       }
+     } else {
+       mem->SystemHeapFree(apc_ptr);
+-      needs_freeing = false;
+     }
+ 
+     uint32_t normal_routine = memory::load_and_swap<uint32_t>(scratch_ptr + 0);
+@@ -816,10 +817,6 @@ void XThread::DeliverAPCs() {
+     REXSYS_DEBUG("Completed delivery of APC to {:08X} ({:08X}, {:08X}, {:08X})", normal_routine,
+                  normal_context, arg1, arg2);
+ 
+-    if (needs_freeing) {
+-      mem->SystemHeapFree(apc_ptr);
+-    }
+-
+     old_irql = kernel::xboxkrnl::xeKeKfAcquireSpinLock(ctx, &kthread->apc_lock);
+   }
+ 
+diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
+index 6b3d30a..4af28ca 100644
+--- a/src/ui/switch_perf.cpp
++++ b/src/ui/switch_perf.cpp
+@@ -48,6 +48,7 @@
+ #include <vector>
+ 
+ #include <switch.h>
++#include <rex/thread/switch_sync_profile.h>
+ 
+ #include "rex/ui/switch_apm.h"
+ #include "rex/ui/switch_saltynx.h"
+@@ -378,6 +379,27 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+     return;
+   }
+ 
++  // Drain the warm-up too, without emitting an artificial one-tick window.
++  {
++    namespace sp = rex::sync_profile;
++    uint64_t v[sp::Count]{};
++    for (auto& shard : sp::shards) {
++      for (unsigned i = 0; i < sp::Count; ++i)
++        v[i] += shard.value[i].exchange(0, std::memory_order_relaxed);
++    }
++    if (elapsed_ticks > 1) {
++      const double ms = 1000.0 / tick_freq;
++      std::fprintf(f, "[sync %.2fs] event_lookup=%" PRIu64 " acquire_ms=%.3f slow_10us=%" PRIu64
++                      " slow_acquire_ms=%.3f spin_attempts=%" PRIu64 " spin_failures=%" PRIu64
++                      " native_waits=%" PRIu64 " blocked_ms=%.3f waitany_polls=%" PRIu64
++                      " event_wakes=%" PRIu64 " signal_to_detect_us_total=%.1f\n",
++                   seconds, v[sp::Lookup], v[sp::AcquireTicks] * ms, v[sp::Slow],
++                   v[sp::SlowTicks] * ms, v[sp::Spins], v[sp::Failed], v[sp::Blocks],
++                   v[sp::BlockTicks] * ms, v[sp::Polls], v[sp::EventWakes],
++                   v[sp::WakeTicks] * ms * 1000.0);
++    }
++  }
++
+   u64 lim_usado = 0, lim_tope = 0, proc_usado = 0, proc_total = 0;
+   LimiteDeMapeo(&lim_usado, &lim_tope, &proc_usado, &proc_total);
+ 
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 84d8bc9..f65c82e 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -1554,19 +1554,23 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
+ // same width and kind, whose rows down plus that height make its height, is that texture at those rows: `base` becomes
+ // the texture's base and `filas` the rows down. nullptr if there is none.
+ RenderDk::Resuelta* RenderDk::BandaDe(uint32_t& base, uint32_t ancho, uint32_t alto_destino, uint32_t pitch,
+-                                      bool profundidad, uint32_t& filas) {
++                                      bool profundidad, uint32_t& filas, bool r8) {
+   static const bool bandas_profundidad = REXCVAR_GET(deko_bandas_profundidad);
+   if (profundidad && !bandas_profundidad) {
+     return nullptr;
+   }
+-  const uint64_t fila_baldosas = uint64_t((pitch + 31) / 32) * 4096;  // 32 rows of 4-byte texels
++  if (!pitch) return nullptr;
++  // R8 base offsets repeat on a 128-row boundary, not every 32 rows.
++  const uint32_t rows = r8 ? 128 : 32;
++  const uint64_t fila_baldosas = uint64_t((pitch + 31) / 32) * 4096;
+   for (auto& [b, r] : resueltas_) {
+-    if (b >= base || r.imagen.profundidad != profundidad || r.imagen.ancho != ancho) {
++    if (b >= base || r.imagen.profundidad != profundidad || r.imagen.ancho != ancho ||
++        (r.imagen.formato == DkImageFormat_R8_Unorm) != r8) {
+       continue;
+     }
+     const uint64_t d = base - b;
+-    if (d % fila_baldosas == 0 && (d / fila_baldosas) * 32 + alto_destino == r.imagen.alto) {
+-      filas = uint32_t(d / fila_baldosas) * 32;
++    if (d % fila_baldosas == 0 && (d / fila_baldosas) * rows + alto_destino == r.imagen.alto) {
++      filas = uint32_t(d / fila_baldosas) * rows;
+       base = b;
+       ++bandas_resueltas_;
+       return &r;
+@@ -1582,7 +1586,9 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+     return nullptr;
+   }
+   static const bool con_flotantes = REXCVAR_GET(deko_destinos_flotantes);
+-  const DkImageFormat formato_host = profundidad                                ? DkImageFormat_Z24S8
++  const bool r8 = !profundidad && formato == uint32_t(xenos::ColorFormat::k_8);
++  const DkImageFormat formato_host = r8                                         ? DkImageFormat_R8_Unorm
++                                     : profundidad                                ? DkImageFormat_Z24S8
+                                      : con_flotantes && CopiaFlotante(formato) ? DkImageFormat_RGBA16_Float
+                                                                                 : DkImageFormat_RGBA8_Unorm;
+   if (auto it = resueltas_.find(base); it != resueltas_.end()) {
+@@ -1601,7 +1607,8 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+       frontal_.pendiente = false;  // its texture moves: nothing to copy into
+     }
+     const bool era_profundidad = r.imagen.formato == DkImageFormat_Z24S8;
+-    const uint64_t aparte = ClaveOtra(base, r.imagen.ancho, r.imagen.alto, era_profundidad);
++    const uint64_t aparte = ClaveOtra(base, r.imagen.ancho, r.imagen.alto, era_profundidad,
++                                        r.imagen.formato == DkImageFormat_R8_Unorm);
+     if (auto viejo = resueltas_otras_.find(aparte); viejo != resueltas_otras_.end()) {
+       DestruirImagen(viejo->second.imagen);  // its memory is only reused after the fence of this slot
+       resueltas_otras_.erase(viejo);
+@@ -1609,7 +1616,7 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+     resueltas_otras_.emplace(aparte, std::move(r));
+     resueltas_.erase(it);
+     SombraMinimoResueltaEscrita(base);
+-    if (auto vuelta = resueltas_otras_.find(ClaveOtra(base, ancho, alto, profundidad));
++    if (auto vuelta = resueltas_otras_.find(ClaveOtra(base, ancho, alto, profundidad, r8));
+         vuelta != resueltas_otras_.end() && vuelta->second.imagen.formato == formato_host) {
+       Resuelta& de_vuelta = resueltas_.emplace(base, std::move(vuelta->second)).first->second;
+       resueltas_otras_.erase(vuelta);
+@@ -1660,8 +1667,28 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion) {
+   return &it->second.imagen;
+ }
+ 
+-const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto) {
++const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto, uint32_t formato_fetch) {
+   const ImagenDk* actual = TexturaResuelta(direccion);
++  using TF = xenos::TextureFormat;
++  const auto fetch = static_cast<TF>(formato_fetch);
++  bool r8 = fetch == TF::k_8 || fetch == TF::k_8_A;
++  // Color and depth resolves can share a base, even at identical dimensions.
++  // Prefer an exact written alternate over the opposite class before size fallback.
++  const bool depth = fetch == TF::k_24_8 || fetch == TF::k_24_8_FLOAT;
++  if ((depth || fetch == TF::k_8_8_8_8) && actual && actual->profundidad != depth &&
++      actual->formato != DkImageFormat_R8_Unorm && !resueltas_otras_.empty()) {
++    const auto it = resueltas_otras_.find(ClaveOtra(direccion, ancho, alto, depth, false));
++    if (it != resueltas_otras_.end() && it->second.escrita && it->second.formato_guest == formato_fetch) {
++      return &it->second.imagen;
++    }
++  }
++  // Preserve the old lookup for addresses without a matching k_8 resolve.
++  if (r8 && (!actual || actual->formato != DkImageFormat_R8_Unorm)) {
++    const auto it = resueltas_otras_.find(ClaveOtra(direccion, ancho, alto, false, true));
++    if (it != resueltas_otras_.end() && it->second.escrita) return &it->second.imagen;
++    r8 = false;
++  }
++  if (!r8 && actual && actual->formato == DkImageFormat_R8_Unorm) actual = nullptr;
+   if (resueltas_otras_.empty() || (actual && actual->ancho == ancho && actual->alto == alto)) {
+     return actual;
+   }
+@@ -1676,7 +1703,8 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, ui
+     considerar(*actual);
+   }
+   for (const auto& [clave, r] : resueltas_otras_) {
+-    if (uint32_t(clave) == direccion && r.escrita && r.imagen.formato != DkImageFormat_Z24S8) {
++    if (uint32_t(clave) == direccion && r.escrita && r.imagen.formato != DkImageFormat_Z24S8 &&
++        (r.imagen.formato == DkImageFormat_R8_Unorm) == r8) {
+       considerar(r.imagen);
+     }
+   }
+@@ -1817,21 +1845,29 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+   if (copiar) {
+     const uint32_t info_destino = reg.rb_copy_dest_info;
+     const uint32_t formato_destino = (info_destino >> 7) & 0x3F;
++    const bool r8 = formato_destino == uint32_t(xenos::ColorFormat::k_8);
++    if (r8) ++r8_requests_;
+     Resuelta* resuelta = nullptr;
+     uint32_t dx = 0, dy = 0;
+     uint32_t base_resuelta = 0;
+     if ((info_destino >> 3) & 0x1) {
+       Rechazar(3, "copia a textura 3D o array: todavia no");
+-    } else if (!CopiaComoRgba8(formato_destino)) {
++    } else if (r8 && (((info_destino >> 13) & 7) != uint32_t(xenos::SurfaceNumberFormat::kUnsignedRepeatingFraction) ||
++                      (info_destino & 7) > uint32_t(xenos::Endian128::k8in128) ||
++                      (info_destino & (1u << 24)) || !vs_salida_valido_ || !fs_copia_color_valido_)) {
++      ++r8_unsupported_;
++      r8_info_ = info_destino;
++      Rechazar(302, "k_8 requiere UNORM sin intercambio y copia 3D");
++    } else if (!CopiaComoRgba8(formato_destino) && !r8) {
+       Rechazar(300 + formato_destino, "formato de copia todavia no soportado");
+     } else {
+       const uint32_t pitch_destino = reg.rb_copy_dest_pitch & 0x3FFF;
+       const uint32_t alto_destino = (reg.rb_copy_dest_pitch >> 16) & 0x3FFF;
+-      // 4 bytes per texel: the base in multiples of 32 texels (GetResolveInfo).
+-      const uint32_t base_x = uint32_t(x0) & ~uint32_t(31);
+-      const uint32_t base_y = uint32_t(y0) & ~uint32_t(31);
+-      const uint32_t base = reg.rb_copy_dest_base + uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y),
+-                                                                                     pitch_destino, 2));
++      const uint32_t log_bpp = r8 ? 0 : 2;
++      const uint32_t base_x = uint32_t(x0) & (~0u << xenos::GetTextureTiledXBaseGranularityLog2(false, log_bpp));
++      const uint32_t base_y = uint32_t(y0) & (~0u << xenos::GetTextureTiledYBaseGranularityLog2(false, log_bpp));
++      const uint32_t base = reg.rb_copy_dest_base +
++          uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y), pitch_destino, log_bpp));
+       dx = uint32_t(x0) - base_x;
+       dy = uint32_t(y0) - base_y;
+       base_resuelta = base & 0x1FFFFFFF;
+@@ -1844,7 +1880,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       const uint32_t ancho_textura =
+           x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
+       uint32_t filas_banda = 0;
+-      if ((resuelta = BandaDe(base_resuelta, ancho_textura, alto_destino, pitch_destino, false, filas_banda))) {
++      if ((resuelta = BandaDe(base_resuelta, ancho_textura, alto_destino, pitch_destino, false, filas_banda, r8))) {
+         dy += filas_banda;  // base_resuelta is now the texture's own
+       }
+       if (!resuelta) {
+@@ -1879,7 +1915,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       const int32_t modo_copia = bits_7e3 ? kCopia7e3 : desde_7e3 ? kCopia8888A7e3 : kCopiaValor;
+       const bool transforma = bits_7e3 || desde_7e3 || sesgo != 0;
+       static const bool frontal_perezoso = REXCVAR_GET(nfsmw_nativo_frontal_perezoso);
+-      const bool frontal = frontal_perezoso && !frontal_apagado_ && base_resuelta == ultimo_frontal_ && !encoger &&
++      const bool frontal = !r8 && frontal_perezoso && !frontal_apagado_ && base_resuelta == ultimo_frontal_ && !encoger &&
+                            !transforma &&
+                            !se_lee && x0 == 0 && y0 == 0 && dx == 0 && dy == 0 && ancho == resuelta->imagen.ancho &&
+                            alto == resuelta->imagen.alto;
+@@ -1904,6 +1940,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+           // On the 3D engine (a fragment barrier, not the copy engine's full one: 8 of them a menu frame), with the
+           // copy's 7e3 handling and exponent bias as any other resolve. The linear blit only if that cannot be done.
+           if (!Copiar3D(*destino_render, fx0, fy0, w, h, resuelta->imagen, dx, dy, modo_copia, escala, muestras)) {
++            if (r8) return Rechazar(302, "fallo de conversion a k_8");
+             LeerMuestras(*destino_render);
+             MarcarGpu(kGpuCopias);
+             AntesDeTransferir();
+@@ -1945,6 +1982,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         if ((!transforma && encoger) ||
+             !Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0), ancho, alto, resuelta->imagen, dx, dy, modo_copia,
+                       escala)) {
++          if (r8 && (!encoger || transforma)) return Rechazar(302, "fallo de conversion a k_8");
+           MarcarGpu(kGpuCopias);
+           AntesDeTransferir();
+           if (!encoger && !mismo_formato) {
+@@ -2507,11 +2545,12 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
+   // these were read back, the CPU read nothing (black scene) or, with 8-bit targets, an 8-bit layout where it
+   // expected 8 bytes of half floats (a white scene).
+   const bool flotante = imagen.formato == DkImageFormat_RGBA16_Float;
++  const bool r8 = imagen.formato == DkImageFormat_R8_Unorm;
+   if (maximo <= 0 || uint64_t(ancho) * alto > uint64_t(maximo) ||
+-      (imagen.formato != DkImageFormat_RGBA8_Unorm && !flotante)) {
++      (imagen.formato != DkImageFormat_RGBA8_Unorm && !flotante && !r8)) {
+     return;
+   }
+-  const uint32_t bytes_texel = flotante ? 8 : 4;
++  const uint32_t bytes_texel = r8 ? 1 : flotante ? 8 : 4;
+   LecturasRanura& l = lecturas_[trabajo_ % kRanuras];
+   const uint32_t bytes = ancho * alto * bytes_texel;
+   if (l.usados + bytes > kBytesLecturaRanura) {
+@@ -2521,6 +2560,7 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
+     }
+     return;
+   }
++  const auto start_read = deko::AhoraNs();
+   const uint32_t offset = uint32_t(trabajo_ % kRanuras) * kBytesLecturaRanura + l.usados;
+   l.usados += (bytes + 255) & ~255u;
+   dkMemBlockFlushCpuCache(lectura_bloque_, offset, bytes);  // nothing of it stays in the CPU's cache
+@@ -2547,6 +2587,7 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
+   }
+   l.pendientes.push_back({offset, reg.rb_copy_dest_base, x0, y0, ancho, alto, reg.rb_copy_dest_pitch & 0x3FFF,
+                           (reg.rb_copy_dest_pitch >> 16) & 0x3FFF, reg.rb_copy_dest_info, bytes_texel});
++  readback_record_ns_ += deko::AhoraNs() - start_read;
+   if (lecturas_hechas_++ == 0) {
+     REXLOG_INFO("[deko3d] lectura de vuelta de texturas resueltas de hasta {} texels (la primera: {:08X}, {}x{})",
+                 maximo, reg.rb_copy_dest_base, ancho, alto);
+@@ -2574,6 +2615,7 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
+     l.usados = 0;
+     return;
+   }
++  const auto start_read = deko::AhoraNs();
+   uint8_t* const fisica = memoria_->TranslatePhysical(0);
+   const auto& tabla = TablaMosaico2DTexel4();
+   for (const LecturaDk& p : l.pendientes) {
+@@ -2582,6 +2624,22 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
+     const bool intercambio = (p.info >> 24) & 0x1;
+     const uint32_t orden_copia = p.info & 0x7;  // Endian128: 0-3 as xenos::Endian
+     const auto orden = orden_copia <= 3 ? static_cast<xenos::Endian>(orden_copia) : xenos::Endian::k8in32;
++    if (p.bytes_texel == 1) {
++      // Endian128 permutes byte lanes within groups of 1, 2, 4, 8 or 16 bytes.
++      constexpr uint8_t lane[] = {0, 1, 3, 2, 7, 15};
++      if (orden_copia >= std::size(lane)) continue;
++      for (uint32_t y = 0; y < p.alto; ++y) {
++        const uint32_t ty = uint32_t(p.y0) + y;
++        if (p.alto_destino && ty >= p.alto_destino) break;
++        for (uint32_t x = 0; x < p.ancho && uint32_t(p.x0) + x < p.pitch; ++x) {
++          const uint32_t tile = DesplazamientoMosaico2D(p.x0 + int32_t(x), int32_t(ty), p.pitch, 0);
++          const uint64_t addr = uint64_t(p.base & 0x1FFFFFFF) + (tile ^ lane[orden_copia]);
++          if (addr < kMemoriaFisica) fisica[addr] = datos[size_t(y) * p.ancho + x];
++        }
++      }
++      ++lecturas_escritas_;
++      continue;
++    }
+     if (p.bytes_texel == 8) {
+       // 16_16_16_16_FLOAT: R, G, B, A as 16-bit halves in the GPU's order (the host image's), red and blue swapped
+       // with copy_dest_swap, then the copy's byte order on each 32-bit word, as the 8-bit path does with its marked
+@@ -2672,6 +2730,7 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
+   }
+   l.pendientes.clear();
+   l.usados = 0;
++  readback_write_ns_ += deko::AhoraNs() - start_read;
+ }
+ 
+ void RenderDk::EscribirLecturasTerminadas() {
+@@ -3519,6 +3578,7 @@ void RenderDk::InformePeriodico() {
+     informe_bytes_subidos_ = bytes_subidos_;
+     informe_ns_grabando_ = ns_grabando_;
+     informe_lecturas_ = lecturas_escritas_;
++    readback_record_ns_ = readback_write_ns_ = r8_requests_ = r8_unsupported_ = r8_info_ = 0;
+     informe_gpu_ns_ = gpu_ns_;
+     informe_gpu_trabajos_ = gpu_trabajos_;
+     informe_espera_ns_ = nucleo_.NsEsperandoValla();
+@@ -3561,6 +3621,23 @@ void RenderDk::InformePeriodico() {
+   const double fotogramas = std::max(1.0, double(fotograma_ - informe_fotogramas_));
+   const uint64_t dibujos = dibujados_ - informe_dibujos_;
+   const deko::EstadisticasNucleo n = nucleo_.TomarEstadisticas();
++  auto allocated = [](const auto& targets) {
++    uint64_t bytes = 0;
++    for (const auto& entry : targets) bytes += entry.second.imagen.memoria.bytes;
++    return bytes;
++  };
++  size_t pending_views = 0;
++  for (const auto& slot : descriptores_por_liberar_) pending_views += slot.size();
++  const auto [blocks, pending_bytes] = nucleo_.PendingImageBlocks();
++  X360_INFORME("[deko3d] resolve active={} active_B={} parked={} parked_B={} views={} free={} pending_views={} "
++               "image_high_water={}/{} sampler_slots={}/{} pending_blocks={} pending_B={} readback_record_ms={:.3f} readback_write_ms={:.3f} "
++               "fence_wait_ms={:.3f} k8_requests={} k8_unsupported={} last_unsupported_info={:08X}",
++               resueltas_.size(), allocated(resueltas_), resueltas_otras_.size(), allocated(resueltas_otras_),
++               vistas_.size(), descriptores_libres_.size(), pending_views, siguiente_descriptor_,
++               nucleo_.config().descriptores_imagen, siguiente_sampler_, nucleo_.config().descriptores_sampler,
++               blocks, pending_bytes, readback_record_ns_ / 1e6, readback_write_ns_ / 1e6,
++               (nucleo_.NsEsperandoValla() - informe_espera_ns_) / 1e6,
++               r8_requests_, r8_unsupported_, r8_info_);
+   X360_INFORME(
+       "[deko3d] ultimos {:.0f} s: {:.1f} fotogramas/s, {:.0f} dibujos por fotograma ({} rechazados en total); GPU "
+       "{:.2f} ms por fotograma ({} trabajos medidos); por fotograma: {:.1f} copias, {:.1f} borrados, {:.1f} barreras de transferencia, {:.2f} MB de subida (vertices, "
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index bef958b..0fe5146 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // nfsmw - deko3d renderer: each draw of the ring. See nfsmw_dk_render.h.
+ //
+ // The decisions are the Vulkan backend's (nfsmw_nativo_dibujos.cpp, Dibujar), ported as they are and in the same
+@@ -1112,6 +1113,30 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+   char nombre[64];
+   std::snprintf(nombre, sizeof(nombre), "%s n%u %08X %08X", entrada.vertices ? "VS" : "PS", entrada.numero, espec,
+                 variante);
++
++  auto ac1_dump = [&](const std::string& glsl) {
++    if (glsl.empty()) return;
++
++    char path[256];
++    std::snprintf(
++        path, sizeof(path),
++        "sdmc:/switch/ac1/shader_dump/%s_%016llX_%08X_%08X.glsl",
++        entrada.vertices ? "vert" : "frag",
++        static_cast<unsigned long long>(clave_cache.huella),
++        clave_cache.especializacion,
++        clave_cache.variante);
++
++    if (FILE* f = std::fopen(path, "rb")) {
++      std::fclose(f);
++      return;
++    }
++
++    if (FILE* f = std::fopen(path, "wb")) {
++      std::fwrite(glsl.data(), 1, glsl.size(), f);
++      std::fclose(f);
++    }
++  };
++
+   auto cargar = [&](const std::vector<uint8_t>& dksh) -> const DkShader* {
+     auto shader = std::make_unique<DkShader>();
+     if (!nucleo_.CargarShader(*shader, dksh, nombre)) {
+@@ -1212,6 +1237,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+         DeclararZTemprana(g.glsl);
+       }
+       std::weak_ptr<Bandeja> bandeja = bandeja_;
++      /* AC1 shader dump disabled */
+       compilador_.Encolar(entrada.vertices, std::move(g.glsl), [bandeja, clave_cache](deko::Compilador::Resultado r) {
+         if (const auto b = bandeja.lock()) {
+           std::lock_guard<std::mutex> cerrojo(b->candado);
+@@ -1236,6 +1262,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+   if (!entrada.vertices && (variante_ps & kVarianteZTemprana)) {
+     DeclararZTemprana(g.glsl);
+   }
++  /* AC1 shader dump disabled */
+   const deko::Compilador::Resultado r = compilador_.Compilar(entrada.vertices, g.glsl);
+   if (!r.ok) {
+     REXLOG_ERROR("[deko3d] {}: uam no lo compila: {}", nombre, r.log);
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 0892df9..316e449 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -515,7 +515,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   const uint32_t swizzle = (f[3] >> 1) & 0xFFF;
+   const uint32_t base = (f[1] >> 12) << 12;
+   if (!cubo && !volumen && !apilada) {
+-    if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF, (f[2] & 0x1FFF) + 1, ((f[2] >> 13) & 0x1FFF) + 1)) {
++    if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF, (f[2] & 0x1FFF) + 1,
++                                                       ((f[2] >> 13) & 0x1FFF) + 1, f[1] & 63)) {
+       // Resolved textures report their size like any other (without it the shadow PCF taps collapse).
+       ancho_out = resuelta->ancho;
+       alto_out = resuelta->alto;
+@@ -526,6 +527,9 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       }
+       // The emulation's copy swaps channels in memory (copy_dest_swap) and the fetch swizzle undoes it; here the copy
+       // is image to image, so the swap goes into the host channels.
++      if (resuelta->formato == DkImageFormat_R8_Unorm) {
++        return VistaDe(*resuelta, swizzle, kSwizzleRRRR);  // Same linear view as a memory-backed k_8.
++      }
+       return VistaDe(*resuelta, swizzle, resuelta->intercambio_rb ? kSwizzleBGRA : kSwizzleRGBA, gamma);
+     }
+   }
+@@ -554,7 +558,25 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   const uint64_t zancada_cara =
+       (uint64_t((pitch_bloques + 31) & ~uint32_t(31)) * tf.bytes * ((bloques_y + 31) & ~uint32_t(31)) + 4095) &
+       ~uint64_t(4095);
+-  const uint32_t claves[5] = {f[0] & 0xFFC003FC, f[1], f[2], (f[4] >> 2) & 0xFF, (f[5] >> 9) | (apilada ? 1u << 31 : 0u)};
++  static const bool cache_mipmaps =
++      REXCVAR_GET(nfsmw_nativo_mipmaps);
++
++  const uint32_t mip_key =
++      cache_mipmaps ? ((f[4] >> 2) & 0xFF) : 0u;
++
++  // With min=max=0 no mip address participates in reads. Keep packed-base,
++  // dimension and reserved bits. Do not canonicalize active mip chains.
++  const uint32_t layout = mip_key ? f[5] : (f[5] & ~0x1FFFF000u);
++  const uint32_t layout_key =
++      cache_mipmaps ? (layout >> 9) : ((f[5] >> 9) & 0x3u);
++
++  const uint32_t claves[5] = {
++      f[0] & 0xFFC003FC,
++      f[1],
++      f[2],
++      mip_key,
++      layout_key | (apilada ? 1u << 31 : 0u)
++  };
+   const uint64_t clave = XXH3_64bits(claves, sizeof(claves));
+ 
+   // Mip levels with the rules of GetSubresourcesFromFetchConstant: no mip address, no mips; the maximum clamped to the
+@@ -639,7 +661,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+           Avisar(32, "no se pudo crear una textura");
+           return VaciaDe(tipo_shader);
+         }
+-        cubo_resuelto.bytes = uint64_t(ancho) * alto * 4 * 6;
++        cubo_resuelto.bytes = cubo_resuelto.imagen.memoria.bytes;
+         bytes_texturas_ += cubo_resuelto.bytes;
+         ++texturas_creadas_;
+         REXLOG_INFO("[deko3d] cubo {:08X} {}x{} con sus caras resueltas", base, ancho, alto);
+@@ -692,11 +714,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       Avisar(32, "no se pudo crear una textura");
+       return VaciaDe(tipo_shader);
+     }
+-    for (uint32_t n = 0; n < niveles; ++n) {
+-      textura.bytes += uint64_t((std::max(ancho_host >> n, 1u) + tf.bloque - 1) / tf.bloque) *
+-                       ((std::max(alto_host >> n, 1u) + tf.bloque - 1) / tf.bloque) * tf.bytes * capas *
+-                       (fondo ? fondo : 1);
+-    }
++    // Charge the host layout including expansion, levels and allocator rounding.
++    textura.bytes = textura.imagen.memoria.bytes;
+     bytes_texturas_ += textura.bytes;
+     ++texturas_creadas_;
+     if (texturas_creadas_ <= 48) {
+@@ -726,13 +745,15 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     }
+   }
+   if (textura.fotograma == fotograma_) {
+-    return listo();  // already checked this frame
++    return textura.con_contenido ? listo() : VaciaDe(tipo_shader);
+   }
+   if (textura.con_contenido && fotograma_ < textura.siguiente) {
+     return listo();
+   }
+   textura.fotograma = fotograma_;
+   textura.serie_export = export_serie_;
++  // A failed read or reservation must leave the last recorded hash intact.
++  uint64_t huella_pendiente = textura.huella_cruda;
+   // 2D and cubemaps: the guest bytes are fingerprinted before untiling; unchanged, nothing to do.
+   if (!volumen) {
+     const uint32_t log2_bloque = Log2Bytes(tf.bytes);
+@@ -859,7 +880,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       }
+       textura.muestra_valida = false;  // new content: its sample is taken at the next whole check
+       textura.muestras_seguidas = 0;
+-      textura.huella_cruda = huella;
++      huella_pendiente = huella;
+     }
+   }
+   // Every level, layer after layer, untiled and in host byte order.
+@@ -890,7 +911,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       textura.siguiente = fotograma_ + textura.intervalo;
+       return listo();
+     }
+-    textura.huella_cruda = huella;
++    huella_pendiente = huella;
+   } else {
+     for (uint32_t c = 0; c < (leer_base ? capas : 0u); ++c) {
+       if (!LeerNivel(dir_base + c * zancada_cara, mosaico, pitch_bloques,
+@@ -919,8 +940,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+                            temporal_.data() + desplazamiento_nivel[n] + bytes_capa_nivel[n] * c);
+       }
+       if (fuera) {
+-        Avisar(39, "nivel de mip fuera de la memoria: se queda a cero");
+-        break;
++        Avisar(39, "nivel de mip fuera de la memoria");
++        return textura.con_contenido ? ranura : VaciaDe(tipo_shader);
+       }
+     }
+   }
+@@ -1027,6 +1048,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+                               volumen ? fondo : capas};
+     dkCmdBufCopyBufferToImage(previos, &origen, &vista, &rect, 0);
+   }
++  textura.huella_cruda = huella_pendiente;
+   textura.con_contenido = true;
+   textura.intervalo = 1;
+   textura.siguiente = fotograma_ + 1;
+diff --git a/include/rex/thread/switch_sync_profile.h b/include/rex/thread/switch_sync_profile.h
+new file mode 100644
+index 0000000..1fdac94
+--- /dev/null
++++ b/include/rex/thread/switch_sync_profile.h
+@@ -0,0 +1,24 @@
++#pragma once
++#if defined(__SWITCH__)
++#include <atomic>
++#include <cstdint>
++#include <switch/arm/counter.h>
++
++namespace rex::sync_profile {
++enum Metric { Lookup, AcquireTicks, Slow, SlowTicks, Spins, Failed, Blocks, BlockTicks,
++              Polls, EventWakes, WakeTicks, Count };
++static_assert(std::atomic<uint64_t>::is_always_lock_free);
++// Static storage survives worker exit. Wraparound only shares a counter shard.
++struct alignas(64) Shard { std::atomic<uint64_t> value[Count]{}; };
++inline Shard shards[64]{};
++inline std::atomic<unsigned> next{0};
++inline void add(Metric m, uint64_t n = 1) {
++  static thread_local const unsigned slot = next.fetch_add(1, std::memory_order_relaxed) % 64;
++  shards[slot].value[m].fetch_add(n, std::memory_order_relaxed);
++}
++inline void spins(unsigned attempts, unsigned failed) {
++  if (attempts) add(Spins, attempts);
++  if (failed) add(Failed, failed);
++}
++}  // namespace rex::sync_profile
++#endif
