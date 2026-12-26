@@ -35,6 +35,9 @@ Original game assets are not included.
 
 ## Credits
 
+See [Third-party notices](THIRD_PARTY_NOTICES.md) for source revisions,
+license texts and unresolved attribution questions.
+
 - ReXGlue SDK contributors
 - ReXGlue SDK NX contributors
 - Xbox360-NX contributors

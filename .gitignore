@@ -1,6 +1,13 @@
 /*
 !/.gitignore
 !/README.md
+!/THIRD_PARTY_NOTICES.md
+!/LICENSES/
+/LICENSES/*
+!/LICENSES/ReXGlue-SDK-NX.txt
+!/LICENSES/Xenia.txt
+!/LICENSES/FFmpeg.md
+!/LICENSES/FFmpeg-LGPL-2.1.txt
 !/CMakeLists.txt
 !/CMakePresets.json
 !/ac1_manifest.toml
