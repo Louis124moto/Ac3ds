@@ -1,0 +1,42 @@
+# Build outputs & caches
+build/
+build_release/
+build_test_core/
+*.o
+*.so
+*.dex
+*.class
+*.apk
+*.zip
+
+# Android SDK & private signing keys (build_apk.sh auto-generates debug.keystore)
+android-34.jar
+*.jar
+*.keystore
+*.jks
+
+# Never commit copyrighted game files, dumps, shaders, saves, or logs
+*.elf
+*.nso
+*.nca
+*.nsp
+*.xci
+*.forge
+*.bk2
+*.bik
+*.bin
+*.ctrl
+romfs/
+save/
+ac2_shaders/
+ac2_apk_logs/
+run_*.txt
+*.log
+vk_pipe_cache.bin
+launch_param.bin
+
+# Local editor / OS / temp files
+.DS_Store
+*.bak
+*.tmp
+*~
