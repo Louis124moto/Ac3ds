@@ -71,3 +71,17 @@ Performance and compatibility are not guaranteed.
 
 Game data, generated game code and compiled game
 binaries are excluded from the public source distribution.
+
+## License
+
+AC1-NX's original project contributions are licensed under
+the GNU General Public License v3.0 only (GPL-3.0-only).
+
+See [LICENSE](LICENSE) for the full license text.
+
+Third-party components retain their respective licenses
+and copyright notices. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+This license does not apply to proprietary game code,
+game assets, or Ubisoft intellectual property.

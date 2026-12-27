@@ -32,3 +32,5 @@
 **/*.forge
 **/*.bin
 **/*.dksh
+
+!/LICENSE
