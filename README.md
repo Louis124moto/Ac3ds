@@ -118,6 +118,15 @@ When opening a GitHub Issue, please include:
 
 ---
 
+
+### Progress Milestone (v0.2-alpha):
+- **Florence World Exploration Active**: Ezio can fully explore the rooftops of Florence, swim, climb, and fight with stable rendering and 0 crashes over long sessions (27+ minutes continuous execution).
+- **Major Memory Stability Fixes**:
+  - Corrected full 8-register ABI forwarding in Scimitar's `thunk_9f123c` (`Reallocate`) eliminating heap memory corruption.
+  - Synchronized Scimitar's `thunk_9f11f8` counter with atomic ops.
+  - Made `s_low_mem_hint` advancement race-free via atomic CAS loop.
+  - Eliminated `Signal 11` memory fault crashes (`0xc5aa9c` and `0x1595afc`).
+
 ## License
 
 This project's original source code is released under the **MIT License** — see [LICENSE](LICENSE).

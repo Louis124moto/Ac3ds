@@ -4528,10 +4528,16 @@ extern "C" void* hle_heap_allocate(size_t sz, size_t align) {
             else memset(p, 0, 4096);
             return p;
         }
-        uintptr_t h = s_low_mem_hint.fetch_add(msz, std::memory_order_relaxed);
-        if (h + msz >= 0x90000000ULL && h < 0xD0000000ULL) {
-            h = 0xD0000000ULL;
-            s_low_mem_hint.store(h + msz, std::memory_order_relaxed);
+        uintptr_t h = s_low_mem_hint.load(std::memory_order_relaxed);
+        for (;;) {
+            uintptr_t cand = h;
+            if (cand + msz >= 0x90000000ULL && cand < 0xD0000000ULL) {
+                cand = 0xD0000000ULL;
+            }
+            if (s_low_mem_hint.compare_exchange_weak(h, cand + msz, std::memory_order_relaxed)) {
+                h = cand;
+                break;
+            }
         }
         p = mmap((void*)h, msz, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         if (p == MAP_FAILED) {
@@ -4900,7 +4906,9 @@ extern "C" void* scimitar_alloc2_hook(uint32_t type, uint32_t size, void* arena)
 
 
 
-extern "C" void* thunk_9f123c_hook(void* obj, void* sz_ptr, uint64_t a2, void* arena) {
+extern "C" void* thunk_9f123c_hook(void* obj, void* sz_ptr, uint64_t a2, void* arena,
+                                   uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
+    (void)obj;
     if ((uintptr_t)arena <= 0x1000ULL) {
         size_t sz = 4096;
         if (sz_ptr && (uintptr_t)sz_ptr > 0x1000ULL) {
@@ -4910,11 +4918,12 @@ extern "C" void* thunk_9f123c_hook(void* obj, void* sz_ptr, uint64_t a2, void* a
         void* ptr = hle_heap_allocate(sz, 16);
         return ptr;
     }
-    // Normal forward
+    // Faithful forward matching 0x9f123c: x0=x3(arena), preserve x1, x2, x4..x7, br vtbl[4]
     void** vtbl = *(void***)arena;
-    typedef void* (*ForwardFn)(void*, void*);
+    if (!vtbl || !vtbl[4]) return nullptr;
+    typedef void* (*ForwardFn)(void*, void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     auto fn = (ForwardFn)vtbl[4];
-    return fn(arena, sz_ptr);
+    return fn(arena, sz_ptr, a2, 0, a4, a5, a6, a7);
 }
 
 extern "C" void* thunk_9f11f8_hook(void* obj, size_t size, uint64_t a2, void* arena) {
@@ -4923,13 +4932,14 @@ extern "C" void* thunk_9f11f8_hook(void* obj, size_t size, uint64_t a2, void* ar
         void* ptr = hle_heap_allocate(sz, 16);
         return ptr;
     }
-    // Normal execution if arena is a valid pointer
+    // Normal execution matching 0x9f11f8: atomic [arena+8]++, mov x0,x3, mov w1,w2, br vtbl[2]
     uint32_t* counter = (uint32_t*)((char*)arena + 8);
-    (*counter)++;
+    __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
     void** vtbl = *(void***)arena;
-    typedef void* (*ForwardFn)(void*, uint64_t);
+    if (!vtbl || !vtbl[2]) return nullptr;
+    typedef void* (*ForwardFn)(void*, uint32_t);
     auto fn = (ForwardFn)vtbl[2];
-    return fn(arena, a2);
+    return fn(arena, (uint32_t)a2);
 }
 
 extern "C" void* scimitar_alloc_hook(size_t size, size_t align, void* arena) {
@@ -5546,6 +5556,35 @@ bool dispatch_real(const char* mangled_name,
             LOGW("[GUARD-HITS-743] 706=%u 707=%u 708=%u 741=%u 742=%u facA=%u facB=%u unp=%u ldr=%u wwise=%u",
                  s_prev_743[0], s_prev_743[1], s_prev_743[2], s_prev_743[3], s_prev_743[4],
                  s_prev_743[5], s_prev_743[6], s_prev_743[7], s_prev_743[8], s_prev_743[9]);
+            {
+                static uint32_t s_p706 = 0, s_p707 = 0;
+                uint32_t c706 = g_guard_hits_743[0], c707 = g_guard_hits_743[1];
+                if ((c706 != s_p706 || c707 != s_p707) && g_main_base) {
+                    s_p706 = c706; s_p707 = c707;
+                    uint64_t mgr = *(uint64_t*)(g_main_base + 0x3a8f4f0ULL);
+                    if (mgr >= 0x40000000ULL && mgr < 0x8000000000ULL && (mgr & 7ULL) == 0) {
+                        uint32_t w28 = *(uint32_t*)(mgr + 0x28);
+                        uint32_t n = (w28 >> 16) & 0x3fffU;
+                        uint64_t arr = *(uint64_t*)(mgr + 0x20);
+                        char ids[160]; int p = 0; ids[0] = 0;
+                        if (arr >= 0x40000000ULL && arr < 0x8000000000ULL && (arr & 7ULL) == 0) {
+                            uint32_t lim = (n < 8U) ? n : 8U;
+                            for (uint32_t i = 0; i < lim && p < 140; i++) {
+                                uint64_t it = *(uint64_t*)(arr + (uint64_t)i * 8ULL);
+                                if (it >= 0x40000000ULL && it < 0x8000000000ULL && (it & 7ULL) == 0)
+                                    p += snprintf(ids + p, sizeof(ids) - p, "%d(r=%u),", *(int32_t*)(it + 0xc), *(uint32_t*)(it + 0x8));
+                                else
+                                    p += snprintf(ids + p, sizeof(ids) - p, "BAD,");
+                            }
+                        }
+                        LOGW("[SESSION-706-SNAP] 706=%u 707=%u mgr=0x%llx cnt=%u ids=[%s]",
+                             c706, c707, (unsigned long long)mgr, n, ids);
+                    } else {
+                        LOGW("[SESSION-706-SNAP] 706=%u 707=%u mgr=0x%llx (INVALID)",
+                             c706, c707, (unsigned long long)mgr);
+                    }
+                }
+            }
         }
         *out_return = 0;
         return true;

@@ -60,7 +60,7 @@ extern "C" uint64_t ac2_get_wait_thread_hits();
 extern "C" void* get_active_nvn_window();
 extern "C" void* get_active_nvn_queue();
 
-extern "C" void* thunk_9f123c_hook(void*, void*, uint64_t, void*);
+extern "C" void* thunk_9f123c_hook(void*, void*, uint64_t, void*, uint64_t, uint64_t, uint64_t, uint64_t);
 extern "C" void* thunk_9f11f8_hook(void*, size_t, uint64_t, void*);
 extern "C" void* scimitar_alloc2_hook(uint32_t, uint32_t, void*);
 extern "C" void* scimitar_chunk_guard_hook(void*, void*, uint32_t, uint32_t, void*, void*);
@@ -173,7 +173,8 @@ extern "C" void* prop_lookup_hook_565(uint64_t* out, void* map, uint32_t key) {
         uint64_t end0 = *(uint64_t*)((uintptr_t)map + 0x40);
         uint64_t end1 = *(uint64_t*)((uintptr_t)map + 0x48);
         bool not_found = (out[4] == 0) || (out[1] == end0 && out[2] == end1 && out[3] == end1);
-        if (not_found) {
+        bool null_3eb8 = (!not_found && key == 0x3eb8de2cU && *(uint64_t*)((uintptr_t)out[4] + 8) == 0);
+        if (not_found || null_3eb8) {
             if (key == 0xecf5ef4aU) {
                 static uint64_t s_fake_entry_ecf5[2] = { 0xecf5ef4aULL, g_main_base + 0x3388690ULL };
                 out[0] = (uint64_t)map;
@@ -186,6 +187,19 @@ extern "C" void* prop_lookup_hook_565(uint64_t* out, void* map, uint32_t key) {
                     LOGI("[HOOK-565] Supplied 0xecf5ef4a -> 0x43388690 in 0xa21320 (hit #%d)", s_hit_cnt + 1);
                 }
                 s_hit_cnt++;
+            } else if (key == 0x3eb8de2cU) {
+                static uint64_t s_fake_entry_3eb8[2] = { 0x3eb8de2cULL, g_main_base + 0x3489998ULL };
+                out[0] = (uint64_t)map;
+                out[1] = end0 ^ 0x10ULL;
+                out[2] = end1 ^ 0x10ULL;
+                out[3] = end1 ^ 0x10ULL;
+                out[4] = (uint64_t)s_fake_entry_3eb8;
+                static int s_hit_3eb8 = 0;
+                if (s_hit_3eb8 < 5) {
+                    LOGI("[HOOK-565] Supplied 0x3eb8de2c -> 0x43489998 in 0xa21320 (mode=%s hit #%d)",
+                         null_3eb8 ? "null_val" : "not_found", s_hit_3eb8 + 1);
+                }
+                s_hit_3eb8++;
             } else {
                 static int s_miss_cnt = 0;
                 if (s_miss_cnt < 25) {
@@ -4931,55 +4945,6 @@ extern "C" int ac2_engine_main(int argc, char** argv) {
         memcpy(site + 8, &vt, 8);
         __builtin___clear_cache((char*)site, (char*)site + 16);
         LOGI("[HOOK 793] 0x41354800 Smart-Ptr RefDec Guard installed!");
-    }
-
-    // [HOOK 794] Null x8 Guard at 0x41bacde8 (fixes run_823 Firenze cinematic Signal 11 @ 0x1bacdf0 fault_addr=0x8)
-    {
-        uint64_t base = g_main_base;
-        uint8_t* site = (uint8_t*)(base + 0x1bacde8ULL);
-        uint8_t* tr = (uint8_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        mprotect((void*)((uintptr_t)site & ~4095ULL), 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
-
-        uint32_t code[24]{};
-        int idx = 0;
-        code[idx++] = 0xf27d3557u; // ands x23, x10, #0x1fff8  (stolen 0x1bacde8)
-        int b_eq0 = idx++;         // b.eq skip_e50
-        int b_n8  = idx++;         // cbz  x8, skip_e50
-        code[idx++] = 0xd367fd10u; // lsr  x16, x8, #39
-        int b_hi8 = idx++;         // cbnz x16, skip_e50
-        code[idx++] = 0xd35efd10u; // lsr  x16, x8, #30
-        int b_lo8 = idx++;         // cbz  x16, skip_e50
-        code[idx++] = 0xb9400918u; // ldr  w24, [x8, #0x8]      (stolen 0x1bacdf0)
-        code[idx++] = 0xaa1f03f6u; // mov  x22, xzr             (stolen 0x1bacdf4)
-        int l_cont = idx++;        // ldr  x16, lit_cont
-        code[idx++] = 0xd61f0200u; // br   x16
-        int i_skip = idx;
-        int l_e50 = idx++;         // ldr  x16, lit_e50
-        code[idx++] = 0xd61f0200u; // br   x16
-        if (idx & 1) code[idx++] = 0xd503201fu; // align literal pool to 8B
-        int lit_cont = idx; idx += 2;
-        int lit_e50  = idx; idx += 2;
-
-        code[b_eq0]  = 0x54000000u | (((uint32_t)(i_skip - b_eq0) & 0x7ffffu) << 5); // b.eq
-        code[b_n8]   = 0xb4000008u | (((uint32_t)(i_skip - b_n8)  & 0x7ffffu) << 5); // cbz x8
-        code[b_hi8]  = 0xb5000010u | (((uint32_t)(i_skip - b_hi8) & 0x7ffffu) << 5); // cbnz x16
-        code[b_lo8]  = 0xb4000010u | (((uint32_t)(i_skip - b_lo8) & 0x7ffffu) << 5); // cbz x16
-        code[l_cont] = 0x58000010u | (((uint32_t)(lit_cont - l_cont) & 0x7ffffu) << 5);
-        code[l_e50]  = 0x58000010u | (((uint32_t)(lit_e50  - l_e50)  & 0x7ffffu) << 5);
-
-        uint64_t t_cont = base + 0x1bacdf8ULL;
-        uint64_t t_e50  = base + 0x1bace50ULL;
-        memcpy(tr, code, (size_t)idx * 4);
-        memcpy(tr + lit_cont * 4, &t_cont, 8);
-        memcpy(tr + lit_e50  * 4, &t_e50,  8);
-        __builtin___clear_cache((char*)tr, (char*)tr + idx * 4);
-
-        uint32_t jmp[] = { 0x58000050u, 0xd61f0200u };
-        uint64_t vt = (uint64_t)(uintptr_t)tr;
-        memcpy(site, jmp, 8);
-        memcpy(site + 8, &vt, 8);
-        __builtin___clear_cache((char*)site, (char*)site + 16);
-        LOGI("[HOOK 794] 0x41bacde8 Null x8 Guard installed (i_skip=%d, sz=%dB)!", i_skip * 4, idx * 4);
     }
 
 
