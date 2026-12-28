@@ -55,7 +55,7 @@ You must own a legal copy of *Assassin's Creed II* (Nintendo Switch) and dump/ex
 ## Known Issues (Help Wanted)
 
 1. **Multi-GPU Support (Adreno / PowerVR / Vulkan 1.1):** Currently only tested on Mali-G57 MC2. Need Vulkan 1.1 fallback/feature checks, format capability probing, and SPIR-V validation across stricter drivers.
-2. **Continuous Transition Soft-Locks:** After adding `HOOK 794` (`0x1bacde8`), continuous transitions (Abstergo car -> Hideout and Hideout Animus -> Firenze) save cleanly and keep rendering without crashing, but can stall before entering the next playable state (reloading the generated save bypasses the stall).
+2. **Animus Transition Overlay Persistence (Sequence 1):** In continuous play from Sequence 1, the Animus transition overlay (white screen with diamond '!') can remain rendered on top of the world while Florence is fully active and rendering underneath (entering and exiting the Pause menu or loading a free-roam save clears it).
 3. **Firenze Opening Sequence & Random `Signal 11` Crashes:**
    - Transitioning into Firenze from an existing save can drop directly into free-roam without replaying Sequence 1.
    - An intermittent `Signal 11` was observed in Firenze (`main.elf + 0xc5aa9c`, corrupted pointer) after extended roaming/swimming.
