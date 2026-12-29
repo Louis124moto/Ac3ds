@@ -1,0 +1,322 @@
+--- a/include/rex/codegen/config.h
++++ b/include/rex/codegen/config.h
+@@ -52,6 +52,9 @@
+   // funclet, which reads the registers its owner left live and would see a zero
+   // from a local. Callers sync their localized copies across the call site.
+   bool shareRegisters = false;
++  // Independently verified interior entries sharing this bounded leaf's exclusive end.
++  std::vector<uint32_t> callbackEntries;
++  bool validCallbackEntries(uint32_t address) const;
+ 
+   // Get effective size (prefers size over end)
+   uint32_t getSize(uint32_t address) const {
+--- a/src/codegen/config.cpp
++++ b/src/codegen/config.cpp
+@@ -13,6 +13,7 @@
+ // TOML config file loading
+ 
+ #include <algorithm>
++#include <charconv>
+ #include <map>
+ #include <set>
+ 
+@@ -81,7 +82,7 @@
+ // Apply a single parsed TOML table onto the config (merge semantics)
+ // ---------------------------------------------------------------------------
+ 
+-void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string& filePath) {
++bool ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string& filePath) {
+   // --- Scalars: last wins ---
+ 
+   // String scalars (only override if present in this file)
+@@ -179,7 +180,20 @@
+     size_t added = 0;
+     for (auto& [key, value] : *functionsTable) {
+       std::string keyStr(key.str());
++      const bool annotated = value.is_table() && value.as_table()->contains("callback_entries");
+       auto addrOpt = ParseHexAddress(keyStr);
++      if (annotated) {
++        // Legacy address parsing tolerates trailing text and narrowing. Never do so here.
++        std::string_view hex(keyStr);
++        if (hex.starts_with("0x") || hex.starts_with("0X"))
++          hex.remove_prefix(2);
++        uint32_t owner;
++        auto [end, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), owner, 16);
++        if (ec != std::errc{} || end != hex.data() + hex.size() || addrOpt != owner) {
++          REXCODEGEN_ERROR("Invalid callback owner key: {}", keyStr);
++          return false;
++        }
++      }
+       if (!addrOpt) {
+         REXCODEGEN_ERROR("Invalid function address key: {}", keyStr);
+         continue;
+@@ -199,6 +213,29 @@
+       fcfg.parent = (*table)["parent"].value_or(0u);
+       fcfg.shareRegisters = (*table)["share_registers"].value_or(false);
+ 
++      if (annotated) {
++        const auto* entries = (*table)["callback_entries"].as_array();
++        auto extent = (*table)[table->contains("size") ? "size" : "end"];
++        if (!entries || entries->empty() || table->contains("size") == table->contains("end") ||
++            !extent.is_integer() || !extent.value<uint32_t>() || table->contains("parent") ||
++            table->contains("share_registers")) {
++          REXCODEGEN_ERROR("Invalid callback_entries or extent for {}", keyStr);
++          return false;
++        }
++        for (const auto& item : *entries) {
++          auto key = item.value<uint32_t>();
++          if (!item.is_integer() || !key) {
++            REXCODEGEN_ERROR("Expected uint32 callback entry for {}", keyStr);
++            return false;
++          }
++          fcfg.callbackEntries.push_back(*key);
++        }
++        if (!fcfg.validCallbackEntries(address)) {
++          REXCODEGEN_ERROR("Invalid callback range or duplicate entry for {}", keyStr);
++          return false;
++        }
++      }
++
+       if (fcfg.size && fcfg.end) {
+         REXCODEGEN_ERROR("Function 0x{:08X}: cannot specify both 'size' and 'end'", address);
+         continue;
+@@ -211,6 +248,10 @@
+ 
+       auto it = cfg.functions.find(address);
+       if (it != cfg.functions.end()) {
++        if (annotated || !it->second.callbackEntries.empty()) {
++          REXCODEGEN_ERROR("Conflicting callback owner declarations at {}", keyStr);
++          return false;
++        }
+         REXCODEGEN_DEBUG("[config]   [functions] 0x{:08X} overridden from {}", address, filePath);
+       }
+       cfg.functions.insert_or_assign(address, std::move(fcfg));
+@@ -381,6 +422,7 @@
+       }
+     }
+   }
++  return true;
+ }
+ 
+ bool ApplyTableWithIncludes(const toml::table& tbl, const std::filesystem::path& base_dir,
+@@ -440,8 +482,7 @@
+       }
+     }
+   }
+-  ApplyToml(tbl, cfg, description);
+-  return true;
++  return ApplyToml(tbl, cfg, description);
+ }
+ 
+ }  // namespace
+@@ -508,6 +549,19 @@
+   return FinalizeConfig(*this);
+ }
+ 
++bool FunctionConfig::validCallbackEntries(uint32_t address) const {
++  const uint64_t limit = uint64_t(address) + getSize(address);
++  if (!address || isChunk() || shareRegisters || bool(size) == bool(end) ||
++      limit > UINT32_MAX || ((address | limit) & 3))
++    return false;
++  std::unordered_set<uint32_t> seen;
++  for (auto pc : callbackEntries) {
++    if ((pc & 3) || pc <= address || pc >= limit || !seen.insert(pc).second)
++      return false;
++  }
++  return !seen.empty();
++}
++
+ RecompilerConfig::ValidationResult RecompilerConfig::Validate() const {
+   ValidationResult result;
+ 
+@@ -543,6 +597,10 @@
+   {
+     std::map<uint32_t, uint32_t> seen;
+     for (const auto& [addr, cfg] : functions) {
++      if (!cfg.callbackEntries.empty() && !cfg.validCallbackEntries(addr)) {
++        result.errors.push_back(fmt::format("Invalid callback entries at 0x{:08X}", addr));
++        result.valid = false;
++      }
+       uint32_t funcSize = cfg.getSize(addr);
+       auto it = seen.find(addr);
+       if (it != seen.end()) {
+--- a/src/codegen/phase_register.cpp
++++ b/src/codegen/phase_register.cpp
+@@ -549,6 +549,7 @@
+   }
+ 
+   // Register CONFIG functions
++  std::vector<std::pair<uint32_t, uint32_t>> callbackRanges;
+   size_t configFuncs = 0, configChunks = 0;
+   for (const auto& [address, cfg] : config.functions) {
+     // XenonAnalyse's function lists (Halo 3's) name every entry of the save/restore helpers as a plain function,
+@@ -561,6 +562,14 @@
+       }
+     }
+     uint32_t size = cfg.getSize(address);
++    if (!cfg.callbackEntries.empty()) {
++      if (!cfg.validCallbackEntries(address) || graph.getFunction(address)) {
++        ctx.errors.Add(AnalysisErrors::Category::UnresolvedCall, address,
++                       "Invalid or conflicting callback owner");
++        return Err(ErrorCategory::Validation, "Invalid callback owner");
++      }
++      callbackRanges.emplace_back(address, address + size);
++    }
+     std::string name = cfg.name.empty() ? fmt::format("sub_{:08X}", address) : cfg.name;
+     auto* node = graph.addFunction(address, size, FunctionAuthority::CONFIG, true);
+     graph.setFunctionName(address, name);
+@@ -613,6 +622,14 @@
+     if (size == 0)
+       size = 4;
+ 
++    // Check even when CONFIG would normally hide a same-address PDATA record.
++    for (auto [start, end] : callbackRanges) {
++      if (beginAddr < end && uint64_t(beginAddr) + size > start) {
++        ctx.errors.Add(AnalysisErrors::Category::UnresolvedCall, start, beginAddr,
++                       "Callback owner overlaps PDATA");
++        return Err(ErrorCategory::Validation, "Conflicting callback and PDATA ranges");
++      }
++    }
+     if (graph.getFunction(beginAddr) != nullptr) {
+       continue;
+     }
+--- a/src/codegen/phase_scan.cpp
++++ b/src/codegen/phase_scan.cpp
+@@ -9,8 +9,12 @@
+  *              See LICENSE file in the project root for full license text.
+  */
+ 
++#include <algorithm>
+ #include <unordered_set>
+ 
++#include "decoded_binary.h"
++#include <fmt/format.h>
++
+ #include <rex/codegen/phases.h>
+ 
+ #include <rex/codegen/config.h>
+@@ -163,6 +167,67 @@
+                    scan.dataRegions.size());
+ }
+ 
++// Evidence for callability comes solely from explicit metadata. Keep overlapping
++// translations to one straight-line integer leaf with a common, exact blr.
++bool supportedCallbackLeaf(CodegenContext& ctx, uint32_t start, uint32_t end) {
++  const auto& cfg = ctx.Config();
++  if (std::none_of(ctx.scan.codeRegions.begin(), ctx.scan.codeRegions.end(),
++                   [&](const auto& r) { return r.contains(start) && end <= r.end; }))
++    return false;
++
++  for (const auto& [addr, node] : ctx.graph.functions()) {
++    if (addr != start && addr < end && (addr >= start || uint64_t(addr) + node->size() > start))
++      return false;
++  }
++  for (auto [addr, size] : ctx.analysisState().invalidInstructions) {
++    if (addr < end && uint64_t(addr) + std::max(1u, size) > start)
++      return false;
++  }
++  for (const auto& [name, addr] : cfg.rexcrtFunctions) {
++    if (addr >= start && addr < end)
++      return false;
++  }
++  for (uint32_t pc = start; pc < end; pc += 4) {
++    const auto* insn = ctx.decoded().get(pc);
++    if (!insn || isInvalid(*insn) || ctx.binary().isInImportExportRange(pc) ||
++        cfg.midAsmHooks.contains(pc) || cfg.switchTables.contains(pc) ||
++        cfg.setJmpAddress == pc || cfg.longJmpAddress == pc)
++      return false;
++    const auto word = uint32_t(insn->code);
++    if (pc == end - 4)
++      return word == 0x4E800020;
++    // addi, addis, ori, oris, xori, xoris, lwz, lbz, stw, stb (no update forms).
++    const auto op = word >> 26;
++    if (!(op == 14 || op == 15 || (op >= 24 && op <= 27) ||
++          op == 32 || op == 34 || op == 36 || op == 38))
++      return false;
++  }
++  return false;
++}
++
++VoidResult registerCallbackEntries(CodegenContext& ctx) {
++  const auto& functions = ctx.Config().functions;
++  for (const auto& [start, cfg] : functions) {
++    if (cfg.callbackEntries.empty())
++      continue;
++    if (!cfg.validCallbackEntries(start) ||
++        !supportedCallbackLeaf(ctx, start, start + cfg.getSize(start))) {
++      ctx.errors.Add(AnalysisErrors::Category::UnresolvedCall, start,
++                     "Unsupported or conflicting callback leaf");
++      return Err(ErrorCategory::Validation, fmt::format("Invalid callback leaf 0x{:08X}", start));
++    }
++  }
++  // Publish only after all declarations pass. Discover each suffix from its
++  // own PC so that the writer never redirects an interior call to the prefix.
++  for (const auto& [start, cfg] : functions) {
++    for (auto entry : cfg.callbackEntries) {
++      ctx.graph.addFunction(entry, start + cfg.getSize(start) - entry, FunctionAuthority::CONFIG, true);
++      ctx.graph.setFunctionName(entry, fmt::format("sub_{:08X}", entry));
++    }
++  }
++  return Ok();
++}
++
+ }  // anonymous namespace
+ 
+ namespace phases {
+@@ -170,7 +235,7 @@
+ VoidResult Scan(CodegenContext& ctx, ProgressReporter* reporter) {
+   (void)reporter;
+   scanBinary(ctx);
+-  return Ok();
++  return registerCallbackEntries(ctx);
+ }
+ 
+ }  // namespace phases
+--- a/src/codegen/phase_validate.cpp
++++ b/src/codegen/phase_validate.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <rex/codegen/phases.h>
+ 
++#include <algorithm>
+ #include <fmt/format.h>
+ 
+ #include <rex/codegen/analysis_errors.h>
+@@ -57,6 +58,22 @@
+     if (fc.isChunk())
+       continue;
+ 
++    if (!fc.callbackEntries.empty()) {
++      auto check = [&](uint32_t pc) {
++        const auto* fn = graph.getFunction(pc);
++        const auto size = addr + fc.getSize(addr) - pc;
++        if (!fn || fn->authority() != FunctionAuthority::CONFIG || !fn->isSealed() ||
++            fn->size() != size || fn->instructions().size() != size / 4 ||
++            fn->blocks().size() != 1 || fn->blocks()[0].base != pc || fn->blocks()[0].size != size) {
++          ctx.errors.Add(AnalysisErrors::Category::UnresolvedCall, pc, addr,
++                         "Callback translation missing or inconsistent with declared range");
++        }
++      };
++      check(addr);
++      for (auto pc : fc.callbackEntries)
++        check(pc);
++    }
++
+     const FunctionNode* node = graph.getFunction(addr);
+     if (!node) {
+       REXCODEGEN_WARN("[functions] 0x{:08X} is not a function entry point", addr);
+@@ -77,6 +94,14 @@
+     for (const auto& [otherAddr, other] : graph.functions()) {
+       if (otherAddr <= addr || otherAddr >= addr + declared)
+         continue;
++      if (std::find(fc.callbackEntries.begin(), fc.callbackEntries.end(), otherAddr) !=
++          fc.callbackEntries.end())
++        continue;
++      if (!fc.callbackEntries.empty()) {
++        ctx.errors.Add(AnalysisErrors::Category::UnresolvedCall, otherAddr, addr,
++                       "Unexpected entry inside declared callback leaf");
++        continue;
++      }
+       auto authority = other->authority();
+       if (authority == FunctionAuthority::PDATA || authority == FunctionAuthority::HELPER) {
+         REXCODEGEN_DEBUG("[functions] 0x{:08X} size 0x{:X} contains {} 0x{:08X}", addr, declared,

@@ -1,0 +1,113 @@
+--- a/src/codegen/phase_gapfill.cpp
++++ b/src/codegen/phase_gapfill.cpp
+@@ -11,7 +11,11 @@
+ 
+ #include "ppc/instruction.h"
+ 
++#include <algorithm>
+ #include <unordered_set>
++#include <vector>
++
++#include <rex/codegen/function_scanner.h>
+ 
+ #include <rex/codegen/phases.h>
+ #include "phase_helpers.h"
+@@ -119,6 +123,47 @@
+   return false;
+ }
+ 
++// Snapshot stronger ownership before any speculative insertion can resolve a
++// pending edge. Mirror containsAddress: CONFIG and PDATA own their entire
++// ranges, including holes after a return. Other discovered nodes own blocks.
++class ExistingCoverage {
++ public:
++  explicit ExistingCoverage(const FunctionGraph& graph) {
++    for (const auto& [base, node] : graph.functions()) {
++      const auto authority = node->authority();
++      if (authority == FunctionAuthority::GAP_FILL)
++        continue;
++      if (authority == FunctionAuthority::PDATA || authority == FunctionAuthority::CONFIG ||
++          node->blocks().empty()) {
++        // Even a pending, unsized declaration reserves its entry instruction.
++        ranges_.emplace_back(base, uint64_t(base) + std::max(4u, node->size()));
++      } else {
++        for (const auto& block : node->blocks())
++          ranges_.emplace_back(block.base, uint64_t(block.base) + block.size);
++      }
++    }
++
++    // Prefix maxima keep a nested short entry from hiding a longer owner.
++    std::sort(ranges_.begin(), ranges_.end());
++    uint64_t high = 0;
++    for (auto& range : ranges_) {
++      high = std::max(high, range.second);
++      range.second = high;
++    }
++  }
++
++  bool intersects(uint32_t start, uint64_t end) const {
++    if (end <= start)
++      return false;
++    auto it = std::lower_bound(ranges_.begin(), ranges_.end(), end,
++                               [](const auto& r, uint64_t limit) { return r.first < limit; });
++    return it != ranges_.begin() && (it - 1)->second > start;
++  }
++
++ private:
++  std::vector<std::pair<uint32_t, uint64_t>> ranges_;
++};
++
+ void gapFillCodeRegions(CodegenContext& ctx) {
+   REXCODEGEN_TRACE("Analyze: checking for uncovered code regions...");
+ 
+@@ -132,6 +177,8 @@
+     knownCallables.insert(addr);
+   }
+ 
++  const ExistingCoverage owned(graph);
++  const auto known = buildKnownFunctions(graph, /*excludeGapFill=*/true);
+   size_t gapsFound = 0;
+   size_t segmentsCreated = 0;
+ 
+@@ -139,20 +186,38 @@
+     // Split region on terminators (blr, tail calls), then check each segment
+     auto segments = splitRegionOnTerminators(region, binary, knownCallables);
+ 
++    std::unordered_set<uint32_t> excluded;
+     for (const auto& segment : segments) {
+       // Skip if this segment's start is already a registered function entry
+       if (graph.isEntryPoint(segment.start))
+         continue;
+ 
+-      // Skip if this segment's start is inside another function
+-      if (auto* containingFunc = graph.getFunctionContaining(segment.start)) {
++      if (graph.getFunctionContaining(segment.start))
+         continue;
+-      }
+ 
+       // Skip if this looks like exception handler data (handler ptr + rdata ptr)
+       if (looksLikeExceptionData(binary, graph, segment.start))
+         continue;
+ 
++      // The linear split may cross an owner, and a conditional path can
++      // reach past the first return. Check both before addFunction notifies
++      // pending callers. Never clip a segment into a new entry or partial body.
++      const bool excludedStart = excluded.contains(segment.start);
++      if (excludedStart || owned.intersects(segment.start, region.end)) {
++        auto preview = discoverBlocks(ctx.decoded(), segment.start, region, known, 0,
++                                      &ctx.Config().switchTables);
++        if (excludedStart || owned.intersects(segment.start, segment.end) ||
++            std::any_of(preview.blocks.begin(), preview.blocks.end(), [&](const Block& block) {
++              return owned.intersects(block.base, uint64_t(block.base) + block.size);
++            })) {
++          // Cleanup would have absorbed later gap starts inside these blocks.
++          // Keep them excluded even though this candidate never enters the graph.
++          for (const auto* insn : preview.instructions)
++            excluded.insert(insn->address);
++          continue;
++        }
++      }
++
+       uint32_t segmentSize = segment.size();
+       graph.addFunction(segment.start, segmentSize, FunctionAuthority::GAP_FILL, false);
+ 
