@@ -64,9 +64,11 @@ static void draw_diagnostics(PrintConsole *top,
     printf("\n");
 
     uint64_t app_total = osGetMemRegionSize(MEMREGION_APPLICATION);
-    uint64_t app_used = osGetMemRegionUsed(MEMREGION_APPLICATION);
+    uint64_t app_free = osGetMemRegionFree(MEMREGION_APPLICATION);
+    uint64_t app_used = (app_total >= app_free) ? (app_total - app_free) : 0;
     uint64_t sys_total = osGetMemRegionSize(MEMREGION_SYSTEM);
-    uint64_t sys_used = osGetMemRegionUsed(MEMREGION_SYSTEM);
+    uint64_t sys_free = osGetMemRegionFree(MEMREGION_SYSTEM);
+    uint64_t sys_used = (sys_total >= sys_free) ? (sys_total - sys_free) : 0;
 
     print_mem_line("APP RAM:", app_used, app_total);
     print_mem_line("SYS RAM:", sys_used, sys_total);

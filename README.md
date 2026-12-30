@@ -41,5 +41,6 @@ Repository baseline complete (Phase 0 + Phase 2 minimal skeleton). Reference res
 - [LICENSE](LICENSE) — MIT License for Ac3ds original code on `main`
 - [docs/TARGET_RELEASE.md](docs/TARGET_RELEASE.md) — canonical AC1 PC target (`GOG 1.02 DX9`)
 - [docs/NEW3DS_BASELINE.md](docs/NEW3DS_BASELINE.md) — New 3DS toolchain, build instructions, diagnostics, and test procedures
+- [docs/ON_DEVICE_INSTALLER.md](docs/ON_DEVICE_INSTALLER.md) — Phase 3 design spec for on-device validation, import, and recovery
 - [docs/REFERENCE_PROJECTS.md](docs/REFERENCE_PROJECTS.md) — isolated reference-project inventory
 - [docs/REUSE_ANALYSIS.md](docs/REUSE_ANALYSIS.md) — New 3DS reuse and license analysis

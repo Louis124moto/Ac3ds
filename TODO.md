@@ -29,10 +29,10 @@ This file tracks actual work. Items are not complete until their acceptance crit
 ## 3. AC1 data installation (design before implementation)
 
 - [ ] Determine the exact supported PC release(s) and required source files (canonical executable pinned to **GOG 1.02 DX9** in `docs/TARGET_RELEASE.md`; full companion file manifest and sizes still to be verified against a user-supplied copy).
-- [ ] Design on-device file selection/import.
-- [ ] Design free-space estimation and safe extraction.
-- [ ] Design integrity checks, resumability, repair, and reinstall.
-- [ ] Keep all proprietary game data outside Git.
+- [x] Design on-device file selection/import (`docs/ON_DEVICE_INSTALLER.md`).
+- [x] Design free-space estimation and safe extraction (`docs/ON_DEVICE_INSTALLER.md`).
+- [x] Design integrity checks, resumability, repair, and reinstall (`docs/ON_DEVICE_INSTALLER.md`).
+- [x] Keep all proprietary game data outside Git (`.gitignore` + `scripts/ci_check.py`).
 - [ ] Validate the complete workflow on the 3DS itself.
 
 ## 4. Runtime and game systems

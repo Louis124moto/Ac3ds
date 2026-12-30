@@ -54,8 +54,8 @@ $(BUILD)/$(TARGET).elf: $(OFILES)
 	@echo linking $(notdir $@)
 	$(CC) $(LDFLAGS) $(OFILES) $(LIBPATHS) $(LIBS) -o $@
 
-$(BUILD)/$(TARGET).smdh: | $(BUILD)
-	smdhtool --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" "$(DEVKITPRO)/libctru/default_icon.png" $@
+$(BUILD)/$(TARGET).smdh: app/icon.png | $(BUILD)
+	smdhtool --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $< $@
 
 $(BUILD)/$(TARGET).3dsx: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).smdh
 	3dsxtool $< $@ --smdh=$(BUILD)/$(TARGET).smdh
