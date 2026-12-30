@@ -68,6 +68,10 @@ jobs:
             src/lzo1x.c src/dsound_mix.c \
             tests/test_lzo_and_audio.c -o build/test_lzo_and_audio
           ./build/test_lzo_and_audio
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/dxt_decode.c src/pica_tex.c \
+            tests/test_gfx_prep.c -o build/test_gfx_prep
+          ./build/test_gfx_prep
 
   build-3ds:
     name: Build New 3DS (.3dsx / .smdh / optional .cia)

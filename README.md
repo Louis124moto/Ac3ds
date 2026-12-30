@@ -33,7 +33,14 @@ The New 3DS has a constrained ARM11 CPU, memory budget, and PICA200 GPU. Archite
 
 ## Current status
 
-Repository baseline complete (Phase 0 + Phase 2 minimal skeleton). Reference research is documented on isolated `reference/*` branches. No game port, extraction pipeline, or renderer is implemented yet.
+Active native development — 3-tab New 3DS workbench (`DIAG`, `INST`, `INPT`) building cleanly to `.3dsx`/`.smdh` on GitHub Actions (`ci-latest` prerelease), plus 7 host-tested clean-room C11 core suites:
+
+- **Diagnostics & benchmarks:** `src/diag_format.c`, `src/bench_suite.c` (INT / VFP f32 / x87-ref f64 / SHA-256 throughput)
+- **On-device installer core (Phase 3):** `src/sha256.c`, `src/installer_plan.c`, `src/install_journal.c`, `src/file_copy.c`
+- **Runtime & format foundations:** `src/guest_mem.c` (bounded 32-bit guest mapper), `src/guest_vfs.c` (Win32 → 3DS SD paths), `src/pe32_parser.c` (PE32/I386 parser & loader), `src/forge_v25.c` (`.forge` v25 streaming index reader), `src/lzo1x.c` (bounds-checked LZO1X decoder)
+- **I/O & graphics prep:** `src/input_map.c` (New 3DS → XInput), `src/dsound_mix.c` (bounded stereo PCM mixer with muted cursor tracking), `src/dxt_decode.c` (DXT1/DXT5 decoder), `src/pica_tex.c` (PICA200 8×8 Morton ABGR8888 swizzler)
+
+Emulator and physical New 3DS hardware test evidence is still pending before marking hardware items complete.
 
 - [TODO.md](TODO.md) — tracked roadmap and Definition of Done
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules and legal constraints
