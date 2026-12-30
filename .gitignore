@@ -1,0 +1,14 @@
+build/
+*.o
+*.d
+*.elf
+*.3dsx
+*.smdh
+*.cia
+*.shbin
+*_shbin.h
+# game data must never be committed
+*.forge
+*.exe
+*.dll
+*.bik
