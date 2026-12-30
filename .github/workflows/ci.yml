@@ -56,6 +56,10 @@ jobs:
             src/sha256.c src/installer_plan.c src/install_journal.c src/file_copy.c src/bench_suite.c \
             tests/test_install_journal.c -o build/test_install_journal
           ./build/test_install_journal
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/guest_mem.c src/guest_vfs.c src/installer_plan.c src/forge_v25.c \
+            tests/test_runtime_core.c -o build/test_runtime_core
+          ./build/test_runtime_core
 
   build-3ds:
     name: Build New 3DS (.3dsx / .smdh / optional .cia)

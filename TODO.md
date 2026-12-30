@@ -39,7 +39,7 @@ This file tracks actual work. Items are not complete until their acceptance crit
 
 - [ ] Inventory executable/platform dependencies.
 - [ ] Define CPU/runtime strategy for ARM11.
-- [ ] Define filesystem and archive access.
+- [ ] Define filesystem and archive access (`src/guest_vfs.c` and clean-room `src/forge_v25.c` header/index reader implemented and host-tested; LZO1X decompression and overlapped I/O remain).
 - [ ] Define input mapping for New 3DS controls.
 - [ ] Define audio/video compatibility strategy.
 - [ ] Prototype scene loading and streaming.
