@@ -171,6 +171,62 @@ static void test_forge_v25(void) {
     assert(ac3ds_forge_v25_iterate(fp, NULL, NULL, NULL) == AC3DS_FORGE_ERR_VERSION);
     fclose(fp);
 
+    /* Compressed container test: 2 chunks (chunk 0 raw "TEST", chunk 1 LZO1X "ABCDABC") */
+    uint8_t cbuf[128];
+    memset(cbuf, 0, sizeof(cbuf));
+    uint64_t magic = AC3DS_FORGE_V25_COMPRESSED_MAGIC;
+    for (int i = 0; i < 8; i++) {
+        cbuf[i] = (uint8_t)((magic >> (i * 8)) & 0xFFu);
+    }
+    cbuf[10] = 1u; /* codec */
+    cbuf[15] = 2u; /* 2 chunks */
+    cbuf[16] = 0u;
+
+    const uint8_t ch0[4] = {'T', 'E', 'S', 'T'};
+    const uint8_t ch1[10] = {21, 'A', 'B', 'C', 'D', 0x4C, 0x00, 0x11, 0x00, 0x00};
+
+    /* Table at offset 17: (raw=4, packed=4), (raw=7, packed=10) */
+    cbuf[17] = 4; cbuf[18] = 0; cbuf[19] = 4; cbuf[20] = 0;
+    cbuf[21] = 7; cbuf[22] = 0; cbuf[23] = 10; cbuf[24] = 0;
+
+    /* Body at offset 25 */
+    wr_u32_le(cbuf + 25, ac3ds_adler32_init0(ch0, sizeof(ch0)));
+    memcpy(cbuf + 29, ch0, sizeof(ch0));
+    wr_u32_le(cbuf + 33, ac3ds_adler32_init0(ch1, sizeof(ch1)));
+    memcpy(cbuf + 37, ch1, sizeof(ch1));
+
+    fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(cbuf, 1, 47, fp) == 47);
+    fclose(fp);
+
+    uint8_t scratch[64];
+    uint8_t decoded[64];
+    size_t decoded_len = 0;
+    uint64_t end_off = 0;
+
+    fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(ac3ds_forge_v25_read_container(fp, 0, scratch, sizeof(scratch),
+                                          decoded, sizeof(decoded),
+                                          &decoded_len, &end_off) == AC3DS_FORGE_OK);
+    fclose(fp);
+    assert(decoded_len == 11 && end_off == 47);
+    assert(memcmp(decoded, "TESTABCDABC", 11) == 0);
+
+    /* Corrupt checksum must return ERR_CHECKSUM */
+    cbuf[25] ^= 0xFFu;
+    fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(cbuf, 1, 47, fp) == 47);
+    fclose(fp);
+    fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(ac3ds_forge_v25_read_container(fp, 0, scratch, sizeof(scratch),
+                                          decoded, sizeof(decoded),
+                                          &decoded_len, &end_off) == AC3DS_FORGE_ERR_CHECKSUM);
+    fclose(fp);
+
     remove(path);
 }
 

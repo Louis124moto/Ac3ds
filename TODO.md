@@ -39,7 +39,7 @@ This file tracks actual work. Items are not complete until their acceptance crit
 
 - [ ] Inventory executable/platform dependencies (clean-room `src/pe32_parser.c` parses PE32/I386 headers/sections into `ac3ds_guest_mem_t`; import/IAT inventory pending).
 - [ ] Define CPU/runtime strategy for ARM11 (4-kernel ARMv6K micro-bench suite wired in `src/main.c`; real N3DS numbers pending).
-- [ ] Define filesystem and archive access (`src/guest_vfs.c`, clean-room `src/forge_v25.c` header/index reader, and bounds-checked `src/lzo1x.c` decompressor implemented and host-tested; compressed chunk framing and overlapped I/O remain).
+- [ ] Define filesystem and archive access (`src/guest_vfs.c`, `src/forge_v25.c` index + compressed-container reader with Adler-32 init-0 + `src/lzo1x.c` host-tested; overlapped I/O remains).
 - [ ] Define input mapping for New 3DS controls (`src/input_map.c` maps Circle Pad, C-Stick, ZL/ZR, positional face buttons to XInput; live test tab in `src/main.c`; hardware check pending).
 - [ ] Define audio/video compatibility strategy (clean-room bounded stereo mixer `src/dsound_mix.c` host-tested with muted cursor advancement; NDSP output and Bink video strategy remain).
 - [ ] Prototype scene loading and streaming.
@@ -50,7 +50,7 @@ This file tracks actual work. Items are not complete until their acceptance crit
 ## 5. Quality and release
 
 - [ ] Automated host-side tests.
-- [ ] Emulator smoke tests.
+- [ ] Emulator smoke tests (`Ac3ds [67326e6]` verified on Azahar; see `docs/TEST_RESULTS.md`).
 - [ ] Physical New 3DS test matrix.
 - [ ] CIA installation and launch test.
 - [ ] 3DSX launch test.

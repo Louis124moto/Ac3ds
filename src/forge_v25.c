@@ -1,4 +1,5 @@
 #include "forge_v25.h"
+#include "lzo1x.h"
 
 #include <string.h>
 
@@ -14,6 +15,10 @@ static const uint8_t FORGE_MAGIC[9] = {'s', 'c', 'i', 'm', 'i', 't', 'a', 'r', '
 #define FORGE_MAX_BLOCKS      256u
 #define FORGE_MAX_BLOCK_COUNT 262144u
 
+static uint16_t rd_u16_le(const uint8_t *b) {
+    return (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
+}
+
 static uint32_t rd_u32_le(const uint8_t *b) {
     return (uint32_t)b[0] |
            ((uint32_t)b[1] << 8) |
@@ -27,6 +32,20 @@ static uint64_t rd_u64_le(const uint8_t *b) {
         v |= ((uint64_t)b[i]) << (i * 8u);
     }
     return v;
+}
+
+uint32_t ac3ds_adler32_init0(const uint8_t *data, size_t len) {
+    const uint32_t mod = 65521u;
+    uint32_t a = 0u;
+    uint32_t b = 0u;
+    if (data == NULL) {
+        return 0u;
+    }
+    for (size_t i = 0; i < len; i++) {
+        a = (a + data[i]) % mod;
+        b = (b + a) % mod;
+    }
+    return (b << 16) | a;
 }
 
 static bool read_at(FILE *fp, uint64_t offset, uint64_t file_size, uint8_t *out, size_t len) {
@@ -139,6 +158,101 @@ ac3ds_forge_status_t ac3ds_forge_v25_iterate(FILE *fp,
 
     if (out_count != NULL) {
         *out_count = visited;
+    }
+    return AC3DS_FORGE_OK;
+}
+
+ac3ds_forge_status_t ac3ds_forge_v25_read_container(FILE *fp,
+                                                    uint64_t container_offset,
+                                                    uint8_t *chunk_scratch,
+                                                    size_t chunk_scratch_cap,
+                                                    uint8_t *dst,
+                                                    size_t dst_cap,
+                                                    size_t *out_len,
+                                                    uint64_t *out_end_offset) {
+    if (fp == NULL || chunk_scratch == NULL || dst == NULL || out_len == NULL) {
+        return AC3DS_FORGE_ERR_ARG;
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        return AC3DS_FORGE_ERR_IO;
+    }
+    long raw_size = ftell(fp);
+    if (raw_size < 0) {
+        return AC3DS_FORGE_ERR_IO;
+    }
+    uint64_t file_size = (uint64_t)raw_size;
+
+    uint8_t hdr[17];
+    if (!read_at(fp, container_offset, file_size, hdr, sizeof(hdr))) {
+        return AC3DS_FORGE_ERR_CORRUPT;
+    }
+    if (rd_u64_le(hdr + 0) != AC3DS_FORGE_V25_COMPRESSED_MAGIC) {
+        return AC3DS_FORGE_ERR_MAGIC;
+    }
+    if (hdr[10] > 1u) {
+        return AC3DS_FORGE_ERR_CODEC;
+    }
+
+    uint16_t chunk_count = rd_u16_le(hdr + 15);
+    uint64_t table_off = container_offset + 17ULL;
+    uint64_t body_off = table_off + ((uint64_t)chunk_count * 4ULL);
+    if (body_off > file_size) {
+        return AC3DS_FORGE_ERR_CORRUPT;
+    }
+
+    uint64_t cur_body = body_off;
+    size_t op = 0;
+
+    for (uint16_t i = 0; i < chunk_count; i++) {
+        uint8_t pair[4];
+        if (!read_at(fp, table_off + ((uint64_t)i * 4ULL), file_size, pair, sizeof(pair))) {
+            return AC3DS_FORGE_ERR_CORRUPT;
+        }
+        uint16_t raw_len = rd_u16_le(pair + 0);
+        uint16_t packed_len = rd_u16_le(pair + 2);
+
+        if (packed_len > chunk_scratch_cap) {
+            return AC3DS_FORGE_ERR_BUFFER;
+        }
+        if (raw_len > dst_cap - op) {
+            return AC3DS_FORGE_ERR_BUFFER;
+        }
+
+        uint8_t chk_bytes[4];
+        if (!read_at(fp, cur_body, file_size, chk_bytes, sizeof(chk_bytes))) {
+            return AC3DS_FORGE_ERR_CORRUPT;
+        }
+        uint32_t expected_chk = rd_u32_le(chk_bytes);
+
+        if (!read_at(fp, cur_body + 4ULL, file_size, chunk_scratch, packed_len)) {
+            return AC3DS_FORGE_ERR_CORRUPT;
+        }
+        cur_body += 4ULL + (uint64_t)packed_len;
+
+        if (ac3ds_adler32_init0(chunk_scratch, packed_len) != expected_chk) {
+            return AC3DS_FORGE_ERR_CHECKSUM;
+        }
+
+        if (packed_len == raw_len) {
+            if (raw_len > 0) {
+                memcpy(dst + op, chunk_scratch, raw_len);
+            }
+            op += raw_len;
+        } else {
+            size_t decoded = 0;
+            if (ac3ds_lzo1x_decompress(chunk_scratch, packed_len,
+                                       dst + op, dst_cap - op, &decoded) != AC3DS_LZO_OK ||
+                decoded != raw_len) {
+                return AC3DS_FORGE_ERR_CORRUPT;
+            }
+            op += decoded;
+        }
+    }
+
+    *out_len = op;
+    if (out_end_offset != NULL) {
+        *out_end_offset = cur_body;
     }
     return AC3DS_FORGE_OK;
 }

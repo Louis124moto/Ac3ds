@@ -269,13 +269,14 @@ static void draw_input_tab(const ac3ds_xpad_state_t *xp) {
 static void draw_bottom_help(PrintConsole *bottom) {
     consoleSelect(bottom);
     consoleClear();
+    /* Bottom console is 40 columns wide; keep every line <= 39 chars. */
     printf("Ac3ds Controls\n");
     printf("--------------\n");
-    printf("L / R  - Switch tab (DIAG / INST / INPT)\n");
-    printf("A      - Run bench (DIAG) / Verify (INST)\n");
-    printf("X      - Toggle COPY / MOVE (INST)\n");
-    printf("SELECT - Refresh screen\n");
-    printf("START  - Exit\n");
+    printf("L / R   Switch tab (DIAG/INST/INPT)\n");
+    printf("A       Bench (DIAG) / Verify (INST)\n");
+    printf("X       Toggle COPY / MOVE (INST)\n");
+    printf("SELECT  Refresh screen\n");
+    printf("START   Exit\n");
     printf("\n");
     printf("Target: AC1 GOG 1.02 DX9\n");
     printf("Data:   sdmc:/3ds/Ac3ds/data/\n");
