@@ -43,7 +43,7 @@ This file tracks actual work. Items are not complete until their acceptance crit
 - [ ] Define input mapping for New 3DS controls (`src/input_map.c` maps Circle Pad, C-Stick, ZL/ZR, positional face buttons to XInput; live test tab in `src/main.c`; hardware check pending).
 - [ ] Define audio/video compatibility strategy (clean-room bounded stereo mixer `src/dsound_mix.c` host-tested with muted cursor advancement; NDSP output and Bink video strategy remain).
 - [ ] Prototype scene loading and streaming.
-- [ ] Prototype PICA200 rendering path (`src/d3d9_bridge.c` state/draw/VRAM/sync-occlusion tracker, `src/dxt_decode.c` BC1/BC3 decoder, and `src/pica_tex.c` 8×8 Morton ABGR8888 swizzler host-tested; `citro3d` draw path remains).
+- [ ] Prototype PICA200 rendering path (`citro3d` + `picasso` shader `shaders/pica_tex.v.pica` uploading a DXT1-decoded, Morton 8×8 swizzled texture on the top screen in `src/main.c`; awaiting CI + hardware verification).
 - [ ] Profile memory, draw calls, CPU cost, and frame pacing.
 - [ ] Implement gameplay systems only after their dependencies are understood.
 

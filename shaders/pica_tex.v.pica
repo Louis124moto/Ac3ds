@@ -1,0 +1,40 @@
+; Ac3ds — minimal PICA200 textured vertex shader (picasso)
+; Transforms position by modelView * projection and passes UV0 to texture unit 0.
+
+; Uniforms
+.fvec projection[4]
+.fvec modelView[4]
+
+; Constants
+.constf c_zero_one(0.0, 1.0, 0.0, 0.0)
+
+; Outputs
+.out outpos position
+.out outtc0 texcoord0
+
+; Inputs (bound via C3D_AttrInfo)
+.alias inpos v0
+.alias intex v1
+
+.proc main
+    ; Homogeneous position r0 = (inpos.xyz, 1.0)
+    mov r0.xyz, inpos
+    mov r0.w, c_zero_one.yyyy
+
+    ; View space: r1 = modelView * r0
+    dp4 r1.x, modelView[0], r0
+    dp4 r1.y, modelView[1], r0
+    dp4 r1.z, modelView[2], r0
+    dp4 r1.w, modelView[3], r0
+
+    ; Clip space: outpos = projection * r1
+    dp4 outpos.x, projection[0], r1
+    dp4 outpos.y, projection[1], r1
+    dp4 outpos.z, projection[2], r1
+    dp4 outpos.w, projection[3], r1
+
+    ; Forward UV0
+    mov outtc0, intex
+
+    end
+.end

@@ -1,6 +1,10 @@
 # Ac3ds
 
-Native Assassin's Creed porting research and development for Nintendo 3DS.
+Native Assassin's Creed (2007) engine and asset port for New Nintendo 3DS.
+
+## Architecture decision (2026-12-31)
+
+Ac3ds targets a **native rewritten New 3DS engine** (`citro3d` / PICA200, ARMv6K) that reads `.forge` v25 assets directly from the user's legally obtained GOG 1.02 DX9 copy — **no JIT and no x86-32 static recompilation** in the runtime path. Hot/UI textures are pre-converted on-device during installation; remaining world textures stream and decode on demand. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Project scope
 
@@ -42,6 +46,8 @@ Active native development — 3-tab New 3DS workbench (`DIAG`, `INST`, `INPT`) b
 
 Physical New 3DS hardware test evidence is still pending before marking hardware items complete.
 
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Option B native engine architecture and hybrid texture caching
+- [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) — measured Azahar / New 3DS results
 - [TODO.md](TODO.md) — tracked roadmap and Definition of Done
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules and legal constraints
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — third-party license tracking
