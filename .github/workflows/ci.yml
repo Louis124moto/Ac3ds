@@ -64,6 +64,10 @@ jobs:
             src/guest_mem.c src/pe32_parser.c src/input_map.c \
             tests/test_pe32_and_input.c -o build/test_pe32_and_input
           ./build/test_pe32_and_input
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/lzo1x.c src/dsound_mix.c \
+            tests/test_lzo_and_audio.c -o build/test_lzo_and_audio
+          ./build/test_lzo_and_audio
 
   build-3ds:
     name: Build New 3DS (.3dsx / .smdh / optional .cia)
