@@ -5,8 +5,8 @@ This file tracks actual work. Items are not complete until their acceptance crit
 ## 0. Repository foundation
 
 - [x] Create the Ac3ds repository.
-- [ ] Add project documentation and reference-project inventory.
-- [ ] Establish branch naming and upstream attribution conventions.
+- [x] Add project documentation and reference-project inventory.
+- [x] Establish branch naming and upstream attribution conventions.
 - [ ] Add contribution rules and third-party license tracking.
 - [ ] Add CI baseline for formatting, static checks, and host-side tests.
 
