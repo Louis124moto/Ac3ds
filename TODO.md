@@ -21,9 +21,9 @@ This file tracks actual work. Items are not complete until their acceptance crit
 ## 2. New 3DS technical baseline
 
 - [ ] Record target SDK/toolchain versions and reproducible build instructions (instructions in `docs/NEW3DS_BASELINE.md`; exact `devkitARM`/`libctru` versions to be recorded from first CI build).
-- [ ] Create a minimal native New 3DS homebrew application (`src/main.c` + `Makefile` added; awaiting CI `devkitARM` build verification).
-- [ ] Verify CIA and 3DSX packaging (`3dsx` and `cia` targets + `app/ac3ds.rsf` added; awaiting CI and device verification).
-- [ ] Add runtime diagnostics for CPU time, memory, GPU workload, and storage (`src/diag_format.c` host-tested; `src/main.c` reports CPU tick/EMA/bench, APP/SYS/Linear RAM, VRAM free, SD free; GPU draw workload tracking comes with renderer).
+- [x] Create a minimal native New 3DS homebrew application (`src/main.c` + `Makefile`; CI `build-3ds` passed on `8f72127`).
+- [ ] Verify CIA and 3DSX packaging (`.3dsx`/`.smdh` built and published to `ci-latest` prerelease on `8f72127`; `.cia` and physical-device launch pending).
+- [ ] Add runtime diagnostics for CPU time, memory, GPU workload, and storage (`src/diag_format.c` host-tested; `src/main.c` reports CPU tick/EMA/4-kernel bench, APP/SYS/Linear RAM, VRAM free, SD free; GPU draw workload tracking comes with renderer).
 - [x] Establish emulator and physical-device test procedures (`docs/NEW3DS_BASELINE.md`).
 
 ## 3. AC1 data installation (design before implementation)
@@ -37,10 +37,10 @@ This file tracks actual work. Items are not complete until their acceptance crit
 
 ## 4. Runtime and game systems
 
-- [ ] Inventory executable/platform dependencies.
-- [ ] Define CPU/runtime strategy for ARM11.
+- [ ] Inventory executable/platform dependencies (clean-room `src/pe32_parser.c` parses PE32/I386 headers/sections into `ac3ds_guest_mem_t`; import/IAT inventory pending).
+- [ ] Define CPU/runtime strategy for ARM11 (4-kernel ARMv6K micro-bench suite wired in `src/main.c`; real N3DS numbers pending).
 - [ ] Define filesystem and archive access (`src/guest_vfs.c` and clean-room `src/forge_v25.c` header/index reader implemented and host-tested; LZO1X decompression and overlapped I/O remain).
-- [ ] Define input mapping for New 3DS controls.
+- [ ] Define input mapping for New 3DS controls (`src/input_map.c` maps Circle Pad, C-Stick, ZL/ZR, positional face buttons to XInput; live test tab in `src/main.c`; hardware check pending).
 - [ ] Define audio/video compatibility strategy.
 - [ ] Prototype scene loading and streaming.
 - [ ] Prototype PICA200 rendering path.

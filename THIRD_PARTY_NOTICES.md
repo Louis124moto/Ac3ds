@@ -4,7 +4,7 @@ This file tracks all third-party code, libraries, and attributed adaptations inc
 
 ## Current status
 
-As of 2026-12-31, the `main` branch contains **no adapted third-party source code and no vendored third-party libraries**. It contains only original Ac3ds documentation, repository configuration, and CI scripts.
+As of 2026-12-31, the `main` branch contains **no copied third-party source code and no vendored third-party libraries**. All C source files on `main` are original clean-room implementations. Format facts for `.forge` v25 (`src/forge_v25.c`) were consulted from the MIT-licensed research repository `Banned445/AC1-Movement-Rewritten` (`e3c838833f9df9228fff49c69a6f3c6285f44ba9`, `src/assets/forge.rs`). Target executable hashes (`src/installer_plan.h`) are quoted from `missingno7/ac1_recomp` and `NecroArchive/assassins-creed-android` (both MIT).
 
 The isolated `reference/*` branches mirror external public repositories for research; each branch keeps its own upstream license and notices and is **not** part of the Ac3ds `main` codebase. See [docs/REFERENCE_PROJECTS.md](docs/REFERENCE_PROJECTS.md) and [docs/REUSE_ANALYSIS.md](docs/REUSE_ANALYSIS.md).
 

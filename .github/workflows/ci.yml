@@ -60,6 +60,10 @@ jobs:
             src/guest_mem.c src/guest_vfs.c src/installer_plan.c src/forge_v25.c \
             tests/test_runtime_core.c -o build/test_runtime_core
           ./build/test_runtime_core
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/guest_mem.c src/pe32_parser.c src/input_map.c \
+            tests/test_pe32_and_input.c -o build/test_pe32_and_input
+          ./build/test_pe32_and_input
 
   build-3ds:
     name: Build New 3DS (.3dsx / .smdh / optional .cia)
