@@ -72,6 +72,11 @@ jobs:
             src/dxt_decode.c src/pica_tex.c \
             tests/test_gfx_prep.c -o build/test_gfx_prep
           ./build/test_gfx_prep
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/guest_mem.c src/guest_vfs.c src/installer_plan.c src/pica_tex.c \
+            src/win32_fs.c src/x86_core.c src/d3d9_bridge.c \
+            tests/test_port_core.c -o build/test_port_core
+          ./build/test_port_core
 
   build-3ds:
     name: Build New 3DS (.3dsx / .smdh / optional .cia)

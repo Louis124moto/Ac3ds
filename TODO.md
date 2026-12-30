@@ -38,12 +38,12 @@ This file tracks actual work. Items are not complete until their acceptance crit
 ## 4. Runtime and game systems
 
 - [ ] Inventory executable/platform dependencies (clean-room `src/pe32_parser.c` parses PE32/I386 headers/sections into `ac3ds_guest_mem_t`; import/IAT inventory pending).
-- [ ] Define CPU/runtime strategy for ARM11 (4-kernel ARMv6K micro-bench suite wired in `src/main.c`; real N3DS numbers pending).
-- [ ] Define filesystem and archive access (`src/guest_vfs.c`, `src/forge_v25.c` index + compressed-container reader with Adler-32 init-0 + `src/lzo1x.c` host-tested; overlapped I/O remains).
+- [ ] Define CPU/runtime strategy for ARM11 (4-kernel ARMv6K micro-bench verified on Azahar; clean-room `src/x86_core.c` reference interpreter executing real x86-32 bytes from `ac3ds_guest_mem_t` host-tested; real N3DS numbers & AOT lifter remain).
+- [ ] Define filesystem and archive access (`src/guest_vfs.c`, `src/win32_fs.c` handle table + overlapped-offset reads, `src/forge_v25.c` index + compressed-container reader with Adler-32 init-0, and `src/lzo1x.c` host-tested).
 - [ ] Define input mapping for New 3DS controls (`src/input_map.c` maps Circle Pad, C-Stick, ZL/ZR, positional face buttons to XInput; live test tab in `src/main.c`; hardware check pending).
 - [ ] Define audio/video compatibility strategy (clean-room bounded stereo mixer `src/dsound_mix.c` host-tested with muted cursor advancement; NDSP output and Bink video strategy remain).
 - [ ] Prototype scene loading and streaming.
-- [ ] Prototype PICA200 rendering path (clean-room `src/dxt_decode.c` BC1/BC3 decoder and `src/pica_tex.c` 8×8 Morton ABGR8888 swizzler host-tested; `citro3d` draw path remains).
+- [ ] Prototype PICA200 rendering path (`src/d3d9_bridge.c` state/draw/VRAM/sync-occlusion tracker, `src/dxt_decode.c` BC1/BC3 decoder, and `src/pica_tex.c` 8×8 Morton ABGR8888 swizzler host-tested; `citro3d` draw path remains).
 - [ ] Profile memory, draw calls, CPU cost, and frame pacing.
 - [ ] Implement gameplay systems only after their dependencies are understood.
 
