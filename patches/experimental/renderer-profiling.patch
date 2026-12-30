@@ -1,0 +1,1955 @@
+diff --git a/include/rex/ui/deko3d/nucleo.h b/include/rex/ui/deko3d/nucleo.h
+index 5310206..07a9961 100644
+--- a/include/rex/ui/deko3d/nucleo.h
++++ b/include/rex/ui/deko3d/nucleo.h
+@@ -217,6 +217,15 @@ class Nucleo {
+   DkGpuAddr ConsultasGpu() const { return consultas_gpu_; }
+ 
+   EstadisticasNucleo TomarEstadisticas();
++  // Sample on the recording thread only, without polling or waiting for fences.
++  std::pair<uint64_t, uint64_t> PendingImageBlocks() const {
++    uint64_t count = 0, bytes = 0;
++    for (const auto& slot : ranuras_) {
++      count += slot.por_liberar.size();
++      for (const auto& block : slot.por_liberar) bytes += block.bytes;
++    }
++    return {count, bytes};
++  }
+ 
+   // Called by deko3d's command buffers when they run out of memory (dkCmdBufMaker::cbAddMem).
+   void MasMemoriaDeComandos(DkCmdBuf cual, size_t minimo);
+@@ -232,6 +241,7 @@ class Nucleo {
+   struct Ranura {
+     DkFence valla{};
+     bool vallada = false;
++    bool observed_done = false;  // Diagnostic only. Never used to skip a fence.
+     uint32_t subida_usada = 0;
+     MemoriaRanura comandos, previos;
+     std::vector<BloqueImagen> por_liberar;
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index f661cb6..b479298 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -19,6 +19,7 @@
+ 
+ #pragma once
+ 
++#include <rex/perf/path_profile.h>
+ #include <deko3d.h>
+ #include <rex/x360/shader_entry.h>
+ #include <rex/x360/render_hooks.h>
+@@ -271,7 +272,7 @@ class RenderDk final : public DestinosNativos {
+   // The resolved texture at that address, if one exists and has content.
+   const ImagenDk* TexturaResuelta(uint32_t direccion);
+   // The one of that size when several were resolved to the address (resueltas_otras_), else as above.
+-  const ImagenDk* TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto);
++  const ImagenDk* TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto, uint32_t formato_fetch);
+   struct Resuelta {
+     ImagenDk imagen;
+     uint32_t formato_guest = 0;
+@@ -280,7 +281,7 @@ class RenderDk final : public DestinosNativos {
+   Resuelta* ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato, bool intercambio_rb,
+                             bool profundidad);
+   Resuelta* BandaDe(uint32_t& base, uint32_t ancho, uint32_t alto_destino, uint32_t pitch, bool profundidad,
+-                    uint32_t& filas);
++                    uint32_t& filas, bool r8 = false);
+   bool CrearImagen(ImagenDk& imagen, DkImageType tipo, DkImageFormat formato, uint32_t ancho, uint32_t alto,
+                    uint32_t capas, uint32_t niveles, uint32_t flags, const char* que,
+                    DkMsMode muestras = DkMsMode_1x);
+@@ -389,7 +390,7 @@ class RenderDk final : public DestinosNativos {
+     uint32_t ancho = 0, alto = 0;
+     uint32_t pitch = 0, alto_destino = 0;  // RB_COPY_DEST_PITCH
+     uint32_t info = 0;                     // RB_COPY_DEST_INFO
+-    uint32_t bytes_texel = 4;              // 4: RGBA8; 8: RGBA16F (16_16_16_16_FLOAT, Halo 3's exposure)
++    uint32_t bytes_texel = 4;              // 1: R8; 4: RGBA8; 8: RGBA16F (16_16_16_16_FLOAT, Halo 3's exposure)
+   };
+   struct LecturasRanura {
+     std::vector<LecturaDk> pendientes;
+@@ -594,14 +595,16 @@ class RenderDk final : public DestinosNativos {
+   // Halo 3 resolves the 1152x640 scene and a 288x160 downscale to the same address every frame, and both are
+   // sampled. Swapped back into resueltas_ when that size is resolved again, so neither is recreated every frame.
+   std::unordered_map<uint64_t, Resuelta> resueltas_otras_;
+-  static uint64_t ClaveOtra(uint32_t base, uint32_t ancho, uint32_t alto, bool profundidad) {
+-    return uint64_t(base) | uint64_t(ancho & 0x3FFF) << 32 | uint64_t(alto & 0x3FFF) << 46 | uint64_t(profundidad) << 60;
++  static uint64_t ClaveOtra(uint32_t base, uint32_t ancho, uint32_t alto, bool profundidad, bool r8) {
++    return uint64_t(base) | uint64_t(ancho & 0x3FFF) << 32 | uint64_t(alto & 0x3FFF) << 46 | uint64_t(profundidad) << 60 | uint64_t(r8) << 61;
+   }
+   // Read-backs: kBytesLecturaRanura per work slot in one CPU-cached, GPU-uncached block
+   std::vector<LecturasRanura> lecturas_;
+   DkMemBlock lectura_bloque_ = nullptr;
+   uint8_t* lectura_cpu_ = nullptr;
+   DkGpuAddr lectura_gpu_ = 0;
++  uint64_t readback_record_ns_ = 0, readback_write_ns_ = 0, r8_requests_ = 0, r8_unsupported_ = 0;
++  uint32_t r8_info_ = 0;
+   uint64_t lecturas_hechas_ = 0, lecturas_escritas_ = 0, lecturas_sin_sitio_ = 0;
+   uint64_t siguiente_aviso_exposicion_ = 0;
+   uint32_t escribir_vista_exposicion_ = 0;  // [vistas] diagnostic: the address to compare through the CPU's views
+@@ -635,6 +638,7 @@ class RenderDk final : public DestinosNativos {
+                             kGpuSubPreparar = 35, kGpuSubPendiente = 36, kGpuSubBanda = 37, kGpuSubBorrados = 6;
+   std::array<uint64_t, kGpuSubBorrados> gpu_sub_borrados_ns_{}, informe_sub_borrados_{};
+   uint64_t marca_fin_previa_ = 0;
++  REX_PATH(rex_path::Jobs path_jobs_{};)
+   std::array<uint64_t, 4> fin_fotogramas_{};  // the last work of each recent frame (deko_fotogramas_en_vuelo)  // raw end timestamp of the last work read
+   // nfsmw_nativo_saltar_borrados_repetidos: per image (its serie), the last clear value while nothing has been
+   // drawn since (the global draw count then).
+@@ -689,6 +693,9 @@ class RenderDk final : public DestinosNativos {
+ 
+   // Shaders
+   std::unordered_map<const EntradaShader*, InfoShader> info_shaders_;
++
++  std::array<const EntradaShader*, 2> last_info_keys_{};
++  std::array<InfoShader*, 2> last_info_values_{};
+   struct ClaveCargado {
+     const EntradaShader* entrada;
+     uint32_t especializacion;
+@@ -730,6 +737,12 @@ class RenderDk final : public DestinosNativos {
+ 
+   // What the draw path has emitted in the current command list
+   struct Grabado {
++    // Last emitted bindings only. No resource ownership or upload decisions.
++    std::array<DkBufExtents, 16> vertices{};
++    uint32_t n_vertices = 0;
++    DkGpuAddr indice_gpu = 0;
++    bool indice_16 = false;
++    bool indice_valido = false;
+     bool valido = false;
+     uint64_t pase[5] = {};
+     bool pase_valido = false;
+diff --git a/src/audio/xma_decoder.cpp b/src/audio/xma_decoder.cpp
+index 3a1bebb..88b01b8 100644
+--- a/src/audio/xma_decoder.cpp
++++ b/src/audio/xma_decoder.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/perf/path_profile.h>
+ #include <rex/audio/xma/context.h>
+ #include <rex/audio/xma/decoder.h>
+ #include <rex/cvar.h>
+@@ -294,12 +295,14 @@ void InformarXma() {
+ }  // namespace
+ 
+ void XmaDecoder::WorkerThreadMain() {
++  REX_PATH(rex_path::self().role.store(4, rex_path::relaxed);)
+   while (worker_running_) {
+     // Okay, let's loop through XMA contexts to find ones we need to decode!
+     bool did_work = false;
+     // First the ones a kick has just enabled: they are reached without walking all 320 or touching their
+     // locks.
+     bool habia_pendientes = false;
++    REX_PATH(const auto readyStart = rex_path::now(); unsigned pending = 0, useful = 0;)
+     for (uint32_t palabra = 0; palabra < kPalabrasPendientes && worker_running_; ++palabra) {
+       uint32_t bits = g_pendientes[palabra].load(std::memory_order_acquire);
+       uint32_t indice = 0;
+@@ -310,6 +313,7 @@ void XmaDecoder::WorkerThreadMain() {
+           continue;  // the kick thread took it (mode 2)
+         }
+         habia_pendientes = true;
++        REX_PATH(++pending;)
+         const auto antes = std::chrono::steady_clock::now();
+         XmaContext& context = contexts_[n];
+         const bool worked = context.Work();
+@@ -318,12 +322,15 @@ void XmaDecoder::WorkerThreadMain() {
+           context.SignalWorkDone();
+           PROFILE_XMA_FRAME_DECODED();
+           g_medida_xma.contextos_trabajador.fetch_add(1, std::memory_order_relaxed);
++          REX_PATH(++useful;)
+           g_medida_xma.trabajo_ns.fetch_add(ns, std::memory_order_relaxed);
+           MaximoXma(g_medida_xma.trabajo_max_ns, ns);
+         }
+         did_work = did_work || worked;
+       }
+     }
++    REX_PATH(rex_path::xmaReady.add(rex_path::now() - readyStart);
++             rex_path::xmaPending.add(pending); rex_path::xmaWork.add(useful);)
+     if (habia_pendientes) {
+       // From the kick to the data being written: the latency the game could notice.
+       const int64_t desde = g_pendiente_desde_ns.load(std::memory_order_acquire);
+@@ -338,15 +345,18 @@ void XmaDecoder::WorkerThreadMain() {
+     // without a mark. Only when there were no pending ones, so the 320 locks are not walked after every
+     // kick and the fast loop keeps the work being counted.
+     if (!habia_pendientes) {
++      REX_PATH(rex_path::Timer scan{rex_path::xmaScan}; unsigned visited = 0, hits = 0;)
+       for (uint32_t n = 0; n < kContextCount && worker_running_; n++) {
+         XmaContext& context = contexts_[n];
+         bool worked = context.Work();
++        REX_PATH(++visited; hits += worked;)
+         if (worked) {
+           context.SignalWorkDone();
+           PROFILE_XMA_FRAME_DECODED();
+         }
+         did_work = did_work || worked;
+       }
++      REX_PATH(rex_path::xmaVisited.add(visited); rex_path::xmaHits.add(hits);)
+     }
+ 
+     if (paused_) {
+@@ -358,6 +368,7 @@ void XmaDecoder::WorkerThreadMain() {
+       continue;
+     }
+     // No work done this iteration, block until signaled.
++    REX_PATH(rex_path::Timer idle{rex_path::xmaIdle};)
+     rex::thread::Wait(work_event_.get(), false);
+   }
+ }
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 5d26022..417ddeb 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -6,6 +6,8 @@
+  * @license     BSD 3-Clause License
+  */
+ 
++#include <rex/perf/path_profile.h>
++#include <rex/thread/switch_sync_profile.h>
+ #include <rex/platform.h>
+ #include <rex/thread.h>
+ 
+@@ -343,6 +345,9 @@ class PosixConditionBase {
+     if (predicate()) {
+       executed = true;
+     } else {
++#if defined(__SWITCH__)
++      const auto blocked_start = armGetSystemTick();
++#endif
+       if (timeout == std::chrono::milliseconds::max()) {
+         cond_.wait(lock, predicate);
+         executed = true;  // Did not time out;
+@@ -354,6 +359,13 @@ class PosixConditionBase {
+         executed = cond_.wait_for(lock, timeout, predicate);
+ #endif
+       }
++#if defined(__SWITCH__)
++      sync_profile::add(sync_profile::Blocks);
++      REX_PATH(const auto end = armGetSystemTick();
++               rex_path::self().block.add(end - blocked_start);
++               if (executed) rex_path::wake(blocked_start, event_tick_, end);)
++      sync_profile::add(sync_profile::BlockTicks, armGetSystemTick() - blocked_start);
++#endif
+     }
+     if (executed) {
+       post_execution();
+@@ -373,6 +385,10 @@ class PosixConditionBase {
+       return std::make_pair(result, 0);
+     }
+ 
++#if defined(__SWITCH__)
++    REX_PATH(rex_path::Timer multiTimer{rex_path::self().multi};)
++    const auto poll_start = wait_all ? 0 : armGetSystemTick();
++#endif
+     auto start_time = std::chrono::steady_clock::now();
+     auto end_time = (timeout == std::chrono::milliseconds::max())
+                         ? std::chrono::steady_clock::time_point::max()
+@@ -382,6 +398,9 @@ class PosixConditionBase {
+     std::vector<std::unique_lock<std::mutex>> locks;
+     locks.reserve(handles.size());
+     while (true) {
++#if defined(__SWITCH__)
++      if (!wait_all) sync_profile::add(sync_profile::Polls);
++#endif
+       size_t first_signaled = std::numeric_limits<size_t>::max();
+       bool condition_met = false;
+       bool all_locked = true;
+@@ -460,6 +479,18 @@ class PosixConditionBase {
+             handles[i]->post_execution();
+           }
+         } else {
++#if defined(__SWITCH__)
++          // Only events expose a signal edge. Ignore pre-signaled handles.
++          const auto edge = handles[first_signaled]->event_tick_;
++          if (edge > poll_start) {
++            const auto detected = armGetSystemTick();
++            if (detected >= edge) {
++              sync_profile::add(sync_profile::EventWakes);
++              REX_PATH(rex_path::wake(poll_start, edge, detected);)
++              sync_profile::add(sync_profile::WakeTicks, detected - edge);
++            }
++          }
++#endif
+           handles[first_signaled]->post_execution();
+         }
+         return std::make_pair(WaitResult::kSuccess, first_signaled);
+@@ -473,7 +504,10 @@ class PosixConditionBase {
+       }
+ 
+       if (timeout == std::chrono::milliseconds::max()) {
++        REX_PATH(const auto pollTick = armGetSystemTick();)
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        REX_PATH(rex_path::poll(pollTick, (1000) * armGetSystemTickFreq() / 1000000,
++                                armGetSystemTick());)
+       } else {
+         // In microseconds. In milliseconds, the remainder of a short wait was
+         // truncated to 0 and sleep_for(0) does not sleep: the alertable wait asks
+@@ -481,7 +515,10 @@ class PosixConditionBase {
+         // audio thread (0x2B) ate a whole core this way.
+         auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(end_time - now);
+         auto sleep_time = std::min(remaining, std::chrono::microseconds(1000));
++        REX_PATH(const auto pollTick = armGetSystemTick();)
+         std::this_thread::sleep_for(sleep_time);
++        REX_PATH(rex_path::poll(pollTick, (sleep_time.count()) * armGetSystemTickFreq() / 1000000,
++                                armGetSystemTick());)
+       }
+     }
+   }
+@@ -493,6 +530,9 @@ class PosixConditionBase {
+  protected:
+   inline virtual bool signaled() const = 0;
+   inline virtual void post_execution() = 0;
++#if defined(__SWITCH__)
++  uint64_t event_tick_ = 0;  // Protected by the existing condition mutex.
++#endif
+   std::condition_variable cond_;
+   std::mutex mutex_;
+ };
+@@ -513,6 +553,9 @@ class PosixCondition<Event> : public PosixConditionBase {
+ 
+   bool Signal() override {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
++#if defined(__SWITCH__)
++    if (!signal_) event_tick_ = armGetSystemTick();
++#endif
+     signal_ = true;
+     cond_.notify_all();
+     return true;
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index f80e13a..5113dae 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/perf/path_profile.h>
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+@@ -202,6 +203,7 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
+ }
+ 
+ void CommandProcessor::WorkerThreadMain() {
++  REX_PATH(rex_path::self().role.store(3, rex_path::relaxed);)
+   if (!SetupContext()) {
+     rex::FatalError("Unable to setup command processor internal state");
+     return;
+@@ -220,6 +222,7 @@ void CommandProcessor::WorkerThreadMain() {
+       // We've run out of commands to execute.
+       // We spin here waiting for new ones, as the overhead of waiting on our
+       // event is too high.
++      REX_PATH(rex_path::Scope empty{rex_path::Empty};)
+       PrepareForWait();
+ #if !REX_PLATFORM_SWITCH
+       uint32_t loop_count = 0;
+@@ -251,7 +254,11 @@ void CommandProcessor::WorkerThreadMain() {
+     assert_true(read_ptr_index_ != write_ptr_index);
+ 
+     // Execute. Note that we handle wraparound transparently.
++    REX_PATH(const auto oldPackets = rex_path::packets;
++             const auto words = primary_buffer_size_ / sizeof(uint32_t);
++             if (words) rex_path::batchWords.add(rex_path::queuedWords(read_ptr_index_, write_ptr_index, words));)
+     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
++    REX_PATH(rex_path::packetBatch.add(rex_path::packets - oldPackets);)
+ 
+     // TODO(benvanik): use reader->Read_update_freq_ and only issue after moving
+     //     that many indices.
+@@ -340,6 +347,7 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
+ }
+ 
+ void CommandProcessor::UpdateWritePointer(uint32_t value) {
++  REX_PATH(rex_path::self().queue.add();)
+   write_ptr_index_ = value;
+   write_ptr_index_event_->Set();
+ }
+@@ -367,6 +375,12 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+ 
+   // Volatile for the WAIT_REG_MEM loop.
+   const_cast<volatile uint32_t&>(regs.values[index]) = value;
++#if REX_PLATFORM_SWITCH
++  // All float constant slots are defined and have no MMIO side effects.
++  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
++    return;
++  }
++#endif
+   if (!regs.GetRegisterInfo(index)) {
+     REXGPU_DEBUG("GPU: Write to unknown register ({:04X} = {:08X})", index, value);
+   }
+@@ -625,6 +639,7 @@ void CommandProcessor::PrepareForWait() {}
+ void CommandProcessor::ReturnFromWait() {}
+ 
+ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t write_index) {
++  REX_PATH(rex_path::Scope decode{rex_path::Decode};)
+   SCOPE_profile_cpu_f("gpu");
+ 
+   // Execute commands!
+@@ -723,8 +738,11 @@ void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
+ }
+ 
+ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
++  REX_PATH(const bool sampleHeader = (++rex_path::packets % 127) == 0;
++           const auto headerStart = sampleHeader ? rex_path::now() : 0;)
+   const uint32_t packet = reader->ReadAndSwap<uint32_t>();
+   const uint32_t packet_type = packet >> 30;
++  REX_PATH(if (sampleHeader) rex_path::headerTicks.add(rex_path::now() - headerStart);)
+   if (packet == 0) {
+     return true;
+   }
+@@ -1037,6 +1055,7 @@ bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* re
+ 
+ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader, uint32_t packet,
+                                                        uint32_t count) {
++  REX_PATH(rex_path::Scope regWait{rex_path::RegWait};)
+   SCOPE_profile_cpu_f("gpu");
+ 
+   // wait until a register or memory location is a specific value
+diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
+index d358f39..ce140c2 100644
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <vector>
+ 
++#include <rex/thread/switch_sync_profile.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/stream.h>
+ #include <rex/system/kernel_state.h>
+@@ -380,7 +381,13 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
+   // We identify this by setting wait_list_flink to a magic value. When set,
+   // wait_list_blink will hold a handle to our object.
+ 
++#if defined(__SWITCH__)
++  const auto lookup_start = armGetSystemTick();
++#endif
+   auto global_lock = rex::thread::global_critical_region::AcquireDirect();
++#if defined(__SWITCH__)
++  const auto acquire_ticks = armGetSystemTick() - lookup_start;
++#endif
+ 
+   auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+ 
+@@ -388,6 +395,18 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
+     as_type = header->type;
+   }
+ 
++#if defined(__SWITCH__)
++  if (as_type == 0 || as_type == 1) {
++    namespace sp = rex::sync_profile;
++    sp::add(sp::Lookup);
++    sp::add(sp::AcquireTicks, acquire_ticks);
++    // Slow acquisition is a contention proxy, not proof of a blocked thread.
++    if (acquire_ticks >= armGetSystemTickFreq() / 100000) {
++      sp::add(sp::Slow);
++      sp::add(sp::SlowTicks, acquire_ticks);
++    }
++  }
++#endif
+   if (header->wait_list_flink == kXObjSignature) {
+     // Already initialized.
+     // TODO: assert if the type of the object != as_type
+diff --git a/src/ui/deko3d/compilador.cpp b/src/ui/deko3d/compilador.cpp
+index 2759b74..f674bca 100644
+--- a/src/ui/deko3d/compilador.cpp
++++ b/src/ui/deko3d/compilador.cpp
+@@ -1,5 +1,6 @@
+ // rex::deko3d (from nfsmw-nx): the shader compile worker. See rex/ui/deko3d/compilador.h.
+ 
++#include <rex/perf/path_profile.h>
+ #include <rex/ui/deko3d/compilador.h>
+ 
+ #include <rex/ui/deko3d/nucleo.h>
+@@ -37,6 +38,7 @@ struct Compilador::Datos {
+     Etapa etapa;
+     std::string glsl;
+     Hecho hecho;
++    REX_PATH(uint64_t queued = 0;)
+   };
+   Thread hilo{};
+   std::mutex candado;
+@@ -48,6 +50,7 @@ struct Compilador::Datos {
+   static void Bucle(void* yo) { static_cast<Datos*>(yo)->Trabajar(); }
+ 
+   void Trabajar() {
++    REX_PATH(rex_path::self().role.store(5, rex_path::relaxed);)
+     const uint64_t t0 = AhoraNs();
+     uam::init(true);
+     const uam::Result prueba = uam::compile(uam::Stage::Fragment, kAutoprueba);
+@@ -68,11 +71,14 @@ struct Compilador::Datos {
+         }
+         tarea = std::move(cola.front());
+         cola.pop_front();
++        REX_PATH(rex_path::uamQueue.add(rex_path::now() - tarea.queued);)
+       }
+       const uam::Stage etapa = tarea.etapa == Etapa::kVertices    ? uam::Stage::Vertex
+                                : tarea.etapa == Etapa::kGeometria ? uam::Stage::Geometry
+                                                                   : uam::Stage::Fragment;
++      REX_PATH(const auto compileStart = rex_path::now();)
+       uam::Result r = uam::compile(etapa, tarea.glsl.c_str());
++      REX_PATH(rex_path::uamTime.add(rex_path::now() - compileStart);)
+       tarea.hecho(Resultado{r.ok, std::move(r.dksh), std::move(r.log)});
+       std::lock_guard<std::mutex> cerrojo(candado);
+       --pendientes;
+@@ -107,6 +113,8 @@ void Compilador::Encolar(Etapa etapa, std::string glsl, Hecho hecho) {
+     std::lock_guard<std::mutex> cerrojo(datos_->candado);
+     datos_->cola.push_back({etapa, std::move(glsl), std::move(hecho)});
+     ++datos_->pendientes;
++    REX_PATH(datos_->cola.back().queued = rex_path::now();
++             rex_path::uamDepth.add(datos_->cola.size());)
+   }
+   datos_->hay_trabajo.notify_one();
+ }
+diff --git a/src/ui/deko3d/nucleo.cpp b/src/ui/deko3d/nucleo.cpp
+index 2b5e380..b0330cc 100644
+--- a/src/ui/deko3d/nucleo.cpp
++++ b/src/ui/deko3d/nucleo.cpp
+@@ -1,5 +1,6 @@
+ // rex::deko3d (from nfsmw-nx): the core. See rex/ui/deko3d/nucleo.h.
+ 
++#include <rex/ui/deko3d/cpu_profile.h>
+ #include <rex/ui/deko3d/nucleo.h>
+ 
+ #include <switch.h>
+@@ -117,9 +118,11 @@ void Dispositivo::Destruir() {
+     return;
+   }
+   if (cola_) {
++    const auto acquire_start = AhoraNs();
+     std::lock_guard<std::mutex> cerrojo(candado_);
++    dkcpu::queueMutex.record(AhoraNs() - acquire_start);
+     if (!dkQueueIsInErrorState(cola_)) {
+-      dkQueueWaitIdle(cola_);
++      dkcpu::timed(dkcpu::queueIdle, [&] { return dkQueueWaitIdle(cola_); });
+     }
+     dkQueueDestroy(cola_);
+     cola_ = nullptr;
+@@ -168,24 +171,30 @@ void Dispositivo::ComprobarCola(const char* antes_de) const {
+ }
+ 
+ void Dispositivo::Enviar(DkCmdList lista, const char* que) {
++  const auto acquire_start = AhoraNs();
+   std::lock_guard<std::mutex> cerrojo(candado_);
++  dkcpu::queueMutex.record(AhoraNs() - acquire_start);
+   ComprobarCola(que);
+-  dkQueueSubmitCommands(cola_, lista);
+-  dkQueueFlush(cola_);
++  dkcpu::timed(dkcpu::submit, [&] { return dkQueueSubmitCommands(cola_, lista); });
++  dkcpu::timed(dkcpu::flush, [&] { return dkQueueFlush(cola_); });
+ }
+ 
+ void Dispositivo::Enviar(DkCmdList primera, DkCmdList segunda, const char* que) {
++  const auto acquire_start = AhoraNs();
+   std::lock_guard<std::mutex> cerrojo(candado_);
++  dkcpu::queueMutex.record(AhoraNs() - acquire_start);
+   ComprobarCola(que);
+-  dkQueueSubmitCommands(cola_, primera);
+-  dkQueueSubmitCommands(cola_, segunda);
+-  dkQueueFlush(cola_);
++  dkcpu::timed(dkcpu::submit, [&] { return dkQueueSubmitCommands(cola_, primera); });
++  dkcpu::timed(dkcpu::submit, [&] { return dkQueueSubmitCommands(cola_, segunda); });
++  dkcpu::timed(dkcpu::flush, [&] { return dkQueueFlush(cola_); });
+ }
+ 
+ void Dispositivo::EsperarInactiva() {
++  const auto acquire_start = AhoraNs();
+   std::lock_guard<std::mutex> cerrojo(candado_);
++  dkcpu::queueMutex.record(AhoraNs() - acquire_start);
+   ComprobarCola("esperar a la GPU");
+-  dkQueueWaitIdle(cola_);
++  dkcpu::timed(dkcpu::queueIdle, [&] { return dkQueueWaitIdle(cola_); });
+ }
+ 
+ int Dispositivo::Adquirir(DkSwapchain cadena) {
+@@ -193,17 +202,21 @@ int Dispositivo::Adquirir(DkSwapchain cadena) {
+   // submitting; only the GPU wait for that image goes into the queue.
+   int imagen = 0;
+   DkFence valla;
+-  dkSwapchainAcquireImage(cadena, &imagen, &valla);
++  dkcpu::timed(dkcpu::acquire, [&] { return dkSwapchainAcquireImage(cadena, &imagen, &valla); });
++  const auto acquire_start = AhoraNs();
+   std::lock_guard<std::mutex> cerrojo(candado_);
++  dkcpu::queueMutex.record(AhoraNs() - acquire_start);
+   ComprobarCola("esperar una imagen de la cadena");
+-  dkQueueWaitFence(cola_, &valla);
++  dkcpu::timed(dkcpu::queueWait, [&] { return dkQueueWaitFence(cola_, &valla); });
+   return imagen;
+ }
+ 
+ void Dispositivo::Presentar(DkSwapchain cadena, int imagen) {
++  const auto acquire_start = AhoraNs();
+   std::lock_guard<std::mutex> cerrojo(candado_);
++  dkcpu::queueMutex.record(AhoraNs() - acquire_start);
+   ComprobarCola("presentar");
+-  dkQueuePresentImage(cola_, cadena, imagen);
++  dkcpu::timed(dkcpu::present, [&] { return dkQueuePresentImage(cola_, cadena, imagen); });
+ }
+ 
+ // ---- One recording thread's command buffer and memory
+@@ -307,7 +320,11 @@ void Nucleo::EmpezarTrabajo(uint64_t trabajo) {
+                static_cast<unsigned long long>(trabajo), ranura_, espera * 2);
+       VaciarRegistro();
+     }
+-    ns_esperando_valla_ += AhoraNs() - antes;
++    const auto dt = AhoraNs() - antes;
++    ns_esperando_valla_ += dt;
++    dkcpu::slotFence.record(dt);
++    if (r.observed_done) dkcpu::repeatedWait.record(dt);
++    r.observed_done = true;
+   }
+   for (const BloqueImagen& b : r.por_liberar) {
+     DevolverAlTrozo(trozos_[size_t(b.trozo)], b.offset, b.bytes);
+@@ -373,21 +390,23 @@ DkCmdList Nucleo::CerrarPrevios() {
+     return 0;
+   }
+   // Uploads (copy engine), descriptor writes and code are done and visible before comandos() runs
+-  dkCmdBufBarrier(previos_, DkBarrier_Full,
+-                  DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader);
++  dkcpu::timed(dkcpu::uploadBarrier, [&] { return dkCmdBufBarrier(previos_, DkBarrier_Full,
++                  DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader); });
+   previos_usados_ = false;
+-  return dkCmdBufFinishList(previos_);
++  return dkcpu::timed(dkcpu::finish, [&] { return dkCmdBufFinishList(previos_); });
+ }
+ 
+ void Nucleo::TerminarTrabajo() {
++  dkcpu::Timer close_timer{dkcpu::close};
+   Ranura& r = ranuras_[ranura_];
+   const DkCmdList previa = CerrarPrevios();
+-  dkCmdBufSignalFence(comandos_, &r.valla, true);
++  dkcpu::timed(dkcpu::signal, [&] { return dkCmdBufSignalFence(comandos_, &r.valla, true); });
+   r.vallada = true;
++  r.observed_done = false;
+   if (previa) {
+-    disp_->Enviar(previa, dkCmdBufFinishList(comandos_), "enviar un trabajo");
++    disp_->Enviar(previa, dkcpu::timed(dkcpu::finish, [&] { return dkCmdBufFinishList(comandos_); }), "enviar un trabajo");
+   } else {
+-    disp_->Enviar(dkCmdBufFinishList(comandos_), "enviar un trabajo");
++    disp_->Enviar(dkcpu::timed(dkcpu::finish, [&] { return dkCmdBufFinishList(comandos_); }), "enviar un trabajo");
+   }
+   abierto_ = false;
+   ++estadisticas_.trabajos;
+@@ -398,15 +417,22 @@ void Nucleo::TerminarTrabajo() {
+ void Nucleo::EnviarParcial() {
+   const DkCmdList previa = CerrarPrevios();
+   if (previa) {
+-    disp_->Enviar(previa, dkCmdBufFinishList(comandos_), "un envio parcial");
++    disp_->Enviar(previa, dkcpu::timed(dkcpu::finish, [&] { return dkCmdBufFinishList(comandos_); }), "un envio parcial");
+   } else {
+-    disp_->Enviar(dkCmdBufFinishList(comandos_), "un envio parcial");
++    disp_->Enviar(dkcpu::timed(dkcpu::finish, [&] { return dkCmdBufFinishList(comandos_); }), "un envio parcial");
+   }
+ }
+ 
+ bool Nucleo::TrabajoTerminado(uint64_t trabajo) {
+   Ranura& r = ranuras_[trabajo % config_.ranuras];
+-  return !r.vallada || dkFenceWait(&r.valla, 0) == DkResult_Success;
++  if (!r.vallada) return true;
++  const auto start = AhoraNs();
++  const bool done = dkFenceWait(&r.valla, 0) == DkResult_Success;
++  const auto dt = AhoraNs() - start;
++  dkcpu::poll.record(dt);
++  if (r.observed_done) dkcpu::repeatedPoll.record(dt);
++  if (done) r.observed_done = true;
++  return done;
+ }
+ 
+ void Nucleo::EsperarTrabajo(uint64_t trabajo, uint64_t ultimo) {
+@@ -421,7 +447,11 @@ void Nucleo::EsperarTrabajo(uint64_t trabajo, uint64_t ultimo) {
+   while (dkFenceWait(&r.valla, 2'000'000'000ll) != DkResult_Success) {
+     disp_->ComprobarCola("esperar el trabajo de un fotograma");
+   }
+-  ns_esperando_valla_ += AhoraNs() - antes;
++  const auto dt = AhoraNs() - antes;
++  ns_esperando_valla_ += dt;
++  dkcpu::frameFence.record(dt);
++  if (r.observed_done) dkcpu::repeatedWait.record(dt);
++  r.observed_done = true;
+ }
+ 
+ Subida Nucleo::Reservar(uint32_t bytes, uint32_t alineacion) {
+@@ -566,7 +596,7 @@ bool Nucleo::CargarShader(DkShader& shader, std::span<const uint8_t> dksh, const
+ 
+ void Nucleo::InvalidarCodigoSiHaceFalta() {
+   if (codigo_nuevo_) {
+-    dkCmdBufBarrier(comandos_, DkBarrier_None, DkInvalidateFlags_Shader);
++    dkcpu::timed(dkcpu::barrierOther, [&] { return dkCmdBufBarrier(comandos_, DkBarrier_None, DkInvalidateFlags_Shader); });
+     codigo_nuevo_ = false;
+   }
+ }
+diff --git a/src/ui/deko3d/presentador.cpp b/src/ui/deko3d/presentador.cpp
+index 47f19e0..fac3ea8 100644
+--- a/src/ui/deko3d/presentador.cpp
++++ b/src/ui/deko3d/presentador.cpp
+@@ -1,5 +1,6 @@
+ // rex::deko3d (from nfsmw-nx): provider, presenter and immediate drawer. See rex/ui/deko3d/presentador.h.
+ 
++#include <rex/ui/deko3d/cpu_profile.h>
+ #include <rex/ui/deko3d/presentador.h>
+ 
+ #include <rex/cvar.h>
+@@ -178,6 +179,7 @@ class PresentadorDeko3d final : public Presenter {
+   // The PNG captures (nfsmw_captura_cada_s): the latest guest output, copied to CPU memory with its own command
+   // buffer (any thread may call this, Presenter's contract) and turned from RGB10A2 into R8 G8 B8 X8.
+   bool CaptureGuestOutput(rex::ui::RawImage& image_out) override {
++    dkcpu::Timer elapsed_scope{dkcpu::capture};
+     std::lock_guard<std::mutex> cerrojo(captura_candado_);
+     uint32_t indice;
+     GuestOutputProperties propiedades;
+@@ -212,15 +214,15 @@ class PresentadorDeko3d final : public Presenter {
+     dkMemBlockFlushCpuCache(captura_bloque_, 0, bytes);  // before the GPU writes it
+     captura_.EmpezarTrabajo(++captura_trabajo_);
+     DkCmdBuf c = captura_.comandos();
+-    dkCmdBufBarrier(c, DkBarrier_Full, DkInvalidateFlags_Image);  // what the ring thread wrote into it
++    dkcpu::timed(dkcpu::uiBarrier, [&] { return dkCmdBufBarrier(c, DkBarrier_Full, DkInvalidateFlags_Image); });  // what the ring thread wrote into it
+     DkImageView v;
+     dkImageViewDefaults(&v, &s.imagen);
+     const DkImageRect rect = {0, 0, 0, ancho, alto, 1};
+     const DkCopyBuf destino = {dkMemBlockGetGpuAddr(captura_bloque_), ancho * 4, ancho * 4 * alto};
+     dkCmdBufCopyImageToBuffer(c, &v, &rect, &destino, 0);
+-    dkCmdBufBarrier(c, DkBarrier_Full, DkInvalidateFlags_L2Cache);
++    dkcpu::timed(dkcpu::uiBarrier, [&] { return dkCmdBufBarrier(c, DkBarrier_Full, DkInvalidateFlags_L2Cache); });
+     captura_.TerminarTrabajo();
+-    captura_.EsperarGpu();
++    dkcpu::timed(dkcpu::captureIdle, [&] { return captura_.EsperarGpu(); });
+     consumidor.unlock();
+     dkMemBlockFlushCpuCache(captura_bloque_, 0, bytes);  // and before the CPU reads it
+     const uint32_t* texeles = static_cast<const uint32_t*>(dkMemBlockGetCpuAddr(captura_bloque_));
+@@ -296,6 +298,7 @@ class PresentadorDeko3d final : public Presenter {
+   }
+ 
+   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override {
++    dkcpu::Timer elapsed_scope{dkcpu::paint};
+     if (!cadena_.creada()) {
+       return PaintResult::kNotPresentedConnectionOutdated;
+     }
+@@ -315,7 +318,7 @@ class PresentadorDeko3d final : public Presenter {
+     GuestOutputPaintConfig configuracion;
+     uint32_t indice;
+     {
+-      std::unique_lock<std::mutex> consumidor(ConsumeGuestOutput(indice, &propiedades, &configuracion));
++      std::unique_lock<std::mutex> consumidor(dkcpu::timed(dkcpu::consume, [&] { return ConsumeGuestOutput(indice, &propiedades, &configuracion); }));
+     }
+     // The mailbox does not give the refresher this image again until a newer one has been acquired, and an image
+     // is only destroyed (a new size) after the GPU is idle: it can be used after leaving the lock.
+@@ -335,7 +338,7 @@ class PresentadorDeko3d final : public Presenter {
+           invalidar |= DkInvalidateFlags_Descriptors;
+         }
+         // The ring thread's writes into the image end before it is sampled (the GPU overlaps submissions)
+-        dkCmdBufBarrier(c, DkBarrier_Fragments, invalidar);
++        dkcpu::timed(dkcpu::uiBarrier, [&] { return dkCmdBufBarrier(c, DkBarrier_Fragments, invalidar); });
+         const auto [salida_ancho, salida_alto] = flujo.effect_output_sizes[flujo.effect_count - 1];
+         const float x0 = float(flujo.output_x) / float(ancho) * 2 - 1;
+         const float x1 = float(flujo.output_x + int32_t(salida_ancho)) / float(ancho) * 2 - 1;
+@@ -592,7 +595,7 @@ class DibujanteDeko3d final : public rex::ui::ImmediateDrawer {
+     dkImageDescriptorInitialize(&d, &vista, false, false);
+     dkCmdBufPushData(cmd, nucleo_.DescriptoresImagen() + ranura * sizeof(d), &d, sizeof(d));
+     // the copy (copy engine) and the descriptor before any draw samples it
+-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
++    dkcpu::timed(dkcpu::uiBarrier, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors); });
+   }
+ 
+   ProveedorDeko3d& proveedor_;
+diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
+index 6b3d30a..2cf0fce 100644
+--- a/src/ui/switch_perf.cpp
++++ b/src/ui/switch_perf.cpp
+@@ -39,6 +39,7 @@
+  * libraries, and the wrappers have to be defined before libnx.a enters the link.
+  */
+ 
++#include <rex/perf/path_profile.h>
+ #include <algorithm>
+ #include <atomic>
+ #include <cinttypes>
+@@ -48,6 +49,7 @@
+ #include <vector>
+ 
+ #include <switch.h>
++#include <rex/thread/switch_sync_profile.h>
+ 
+ #include "rex/ui/switch_apm.h"
+ #include "rex/ui/switch_saltynx.h"
+@@ -378,6 +380,29 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+     return;
+   }
+ 
++  // Drain the warm-up too, without emitting an artificial one-tick window.
++  {
++    namespace sp = rex::sync_profile;
++    uint64_t v[sp::Count]{};
++    for (auto& shard : sp::shards) {
++      for (unsigned i = 0; i < sp::Count; ++i)
++        v[i] += shard.value[i].exchange(0, std::memory_order_relaxed);
++    }
++    if (elapsed_ticks > 1) {
++      const double ms = 1000.0 / tick_freq;
++      std::fprintf(f, "[sync %.2fs] event_lookup=%" PRIu64 " acquire_ms=%.3f slow_10us=%" PRIu64
++                      " slow_acquire_ms=%.3f spin_attempts=%" PRIu64 " spin_failures=%" PRIu64
++                      " spin_probes=%" PRIu64 " spin_elapsed_ms=%.3f spin_acquired=%" PRIu64
++                      " native_waits=%" PRIu64 " blocked_ms=%.3f waitany_polls=%" PRIu64
++                      " event_wakes=%" PRIu64 " signal_to_detect_us_total=%.1f\n",
++                   seconds, v[sp::Lookup], v[sp::AcquireTicks] * ms, v[sp::Slow],
++                   v[sp::SlowTicks] * ms, v[sp::Spins], v[sp::Failed],
++                   v[sp::SpinProbes], v[sp::SpinTicks] * ms, v[sp::SpinAcquired], v[sp::Blocks],
++                   v[sp::BlockTicks] * ms, v[sp::Polls], v[sp::EventWakes],
++                   v[sp::WakeTicks] * ms * 1000.0);
++    }
++  }
++
+   u64 lim_usado = 0, lim_tope = 0, proc_usado = 0, proc_total = 0;
+   LimiteDeMapeo(&lim_usado, &lim_tope, &proc_usado, &proc_total);
+ 
+@@ -629,6 +654,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+     const bool activo = s.cpu >= 1.0;
+     u64 tid = 0;
+     svcGetThreadId(&tid, s.handle.load());
++    REX_PATH(if (auto* w = rex_path::find(tid, true)) w->cpuTicks.store(s.last_ticks, rex_path::relaxed);)
+     // Horizon priority, preferred core and allowed cores: who can take the CPU from whom.
+     s32 prioridad = -1;
+     s32 preferido = -1;
+@@ -709,6 +735,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+     }
+   }
+   std::fputc('\n', f);
++  REX_PATH(rex_path::report(f, tick_freq, g_base, g_text_hi);)
+   std::fclose(f);
+ }
+ 
+@@ -842,10 +869,13 @@ void ProfilerMain(void*) {
+         continue;
+       }
+       if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
++        REX_PATH(rex_path::pauseFailed.add();)
+         break;
+       }
+       ThreadContext ctx;
+       const Result rc = svcGetThreadContext3(&ctx, h);
++      REX_PATH(if (R_FAILED(rc)) rex_path::contextFailed.add();
++               else if (g_sample_count == kMaxSamples) rex_path::samplesFull.add();)
+       if (R_SUCCEEDED(rc) && g_sample_count < kMaxSamples) {
+         Sample& out = g_samples[g_sample_count++];
+         out = {};
+@@ -920,6 +950,10 @@ Result __wrap_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_m
+   const Result rc = __real_threadCreate(t, entry, arg, stack_mem, stack_sz, prio, cpuid);
+   if (R_SUCCEEDED(rc) && t) {
+     Register(t->handle);
++    REX_PATH(u64 id = 0;
++      svcGetThreadId(&id, t->handle);
++      rex_path::created(id, reinterpret_cast<uintptr_t>(entry),
++                        reinterpret_cast<uintptr_t>(__builtin_return_address(0)), stack_sz);)
+   }
+   return rc;
+ }
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 84d8bc9..0548695 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -1,6 +1,8 @@
+ // nfsmw - deko3d renderer: frames and work slots, render targets, copies (resolve and clear), the output pass with
+ // the game's gamma ramp, the DKSH cache file and the statistics. See nfsmw_dk_render.h.
+ 
++#include <rex/perf/path_profile.h>
++#include <rex/ui/deko3d/cpu_profile.h>
+ #include <rex/x360/deko/destinos.h>
+ 
+ #include <rex/cvar.h>
+@@ -666,7 +668,10 @@ void RenderDk::AsegurarTrabajo() {
+   if (nucleo_.TrabajoAbierto()) {
+     return;
+   }
+-  nucleo_.EmpezarTrabajo(++trabajo_);
++  {
++    REX_PATH(rex_path::Scope phase{rex_path::Fence};)
++    nucleo_.EmpezarTrabajo(++trabajo_);
++  }
+   // The descriptors freed the last time this slot was recorded: its fence has just been waited for. The same for
+   // the read-backs recorded then, if Presentar has not written them yet.
+   auto& libres = descriptores_por_liberar_[trabajo_ % kRanuras];
+@@ -697,8 +702,8 @@ void RenderDk::InicioDeTrabajo() {
+   copia3d_pendiente_ = false;
+   // What an earlier submission sampled or wrote (the previous output pass, the presenter's paint of the same image)
+   // is done before this one's draws; the caches forget what the CPU rewrote in this slot's memory.
+-  dkCmdBufBarrier(cmd, DkBarrier_Fragments,
+-                  DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors);
++  dkcpu::timed(dkcpu::barrierFragment, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Fragments,
++                  DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors); });
+   dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Disable);
+   nucleo_.BindDescriptores();
+   OlvidarEstado();
+@@ -711,11 +716,12 @@ void RenderDk::CerrarTrabajo() {
+   TerminarPase();  // the deferred sky belongs to this work's pass
+   // The work's read-backs, from their images to the buffer in one copy engine phase (LeerResuelta).
+   if (!lecturas_aplazadas_.empty()) {
++    dkcpu::Timer drain_timer{dkcpu::drain};
+     AntesDeTransferir();
+     for (LecturaAplazada& l : lecturas_aplazadas_) {
+       const DkImageView vista = VistaCompleta(l.imagen.imagen);
+       const DkImageRect rect = {0, 0, 0, l.ancho, l.alto, 1};
+-      dkCmdBufCopyImageToBuffer(nucleo_.comandos(), &vista, &rect, &l.destino, 0);
++      dkcpu::timed(dkcpu::deferred, [&] { return dkCmdBufCopyImageToBuffer(nucleo_.comandos(), &vista, &rect, &l.destino, 0); });
+       DestruirImagen(l.imagen);  // its memory is given back after this work's fence
+     }
+     lecturas_aplazadas_.clear();
+@@ -727,7 +733,11 @@ void RenderDk::CerrarTrabajo() {
+     transferencia_sin_barrera_ = false;
+   }
+   MarcarGpu(kGpuFin);
+-  nucleo_.TerminarTrabajo();
++  {
++    REX_PATH(rex_path::Scope phase{rex_path::Submit};)
++    nucleo_.TerminarTrabajo();
++  }
++  REX_PATH(path_jobs_.submitted(trabajo_);)
+ }
+ 
+ void RenderDk::MarcarGpu(uint32_t categoria) {
+@@ -777,10 +787,13 @@ void RenderDk::LeerMarcasGpu(uint32_t ranura) {
+   // The GPU idle between the previous work's end and this one's start; longer than 100 ms is a pause, not a gap.
+   if (marca_fin_previa_ && inicio > marca_fin_previa_) {
+     const double hueco = double(inicio - marca_fin_previa_) * deko::kNsPorUnidadGpu;
++    REX_PATH(path_jobs_.retire(ranura, uint64_t(hueco), true);)
+     if (hueco < 100e6) {
+       gpu_categorias_ns_[kGpuHuecoEntreTrabajos] += uint64_t(hueco);
+     }
+   }
++  REX_PATH(if (!marca_fin_previa_ || inicio <= marca_fin_previa_)
++             path_jobs_.retire(ranura, 0, marca_fin_previa_ && inicio == marca_fin_previa_);)
+   marca_fin_previa_ = previa;
+   m.clear();
+ }
+@@ -799,7 +812,7 @@ void RenderDk::OlvidarEstado() {
+ }
+ 
+ void RenderDk::BarreraTransferencia() {
+-  dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Full, DkInvalidateFlags_Image);
++  dkcpu::timed(dkcpu::barrierFull, [&] { return dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Full, DkInvalidateFlags_Image); });
+   ++barreras_;
+ }
+ 
+@@ -814,21 +827,21 @@ void RenderDk::AntesDeTransferir() {
+ void RenderDk::AntesDe3D() {
+   if (transferencia_sin_barrera_) {
+     // The transfer is done and the texture caches forget the old texels (and ZCULL, if a depth changed).
+-    dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Full,
+-                    DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u));
++    dkcpu::timed(dkcpu::barrierFull, [&] { return dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Full,
++                    DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u)); });
+     ++barreras_;
+     transferencia_sin_barrera_ = false;
+     invalidar_zcull_ = false;
+     copia3d_pendiente_ = false;
+   } else if (copia3d_pendiente_) {
+     // A 3D copy: what it wrote is sampled from now on, and its source may be written (cleared, drawn on) next.
+-    dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Fragments,
+-                    DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u));
++    dkcpu::timed(dkcpu::barrierFragment, [&] { return dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Fragments,
++                    DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u)); });
+     ++barreras_fragmentos_;
+     copia3d_pendiente_ = false;
+     invalidar_zcull_ = false;
+   } else if (invalidar_zcull_) {
+-    dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_None, DkInvalidateFlags_Zcull);
++    dkcpu::timed(dkcpu::barrierOther, [&] { return dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_None, DkInvalidateFlags_Zcull); });
+     invalidar_zcull_ = false;
+   }
+   trabajo_3d_sin_barrera_ = true;
+@@ -884,8 +897,8 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   }
+   if (rop_sin_barrera_ || copia3d_pendiente_) {
+     // The source was drawn (or copied into) since the last barrier: its writes must reach the texture units.
+-    dkCmdBufBarrier(cmd, DkBarrier_Fragments,
+-                    DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u));
++    dkcpu::timed(dkcpu::barrierFragment, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Fragments,
++                    DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u)); });
+     ++barreras_fragmentos_;
+     rop_sin_barrera_ = false;
+     copia3d_pendiente_ = false;
+@@ -1268,7 +1281,7 @@ void RenderDk::RestaurarEstencil(const ImagenDk& color, ImagenDk& profundidad, c
+   DkCmdBuf cmd = nucleo_.comandos();
+   MarcarGpu(kGpuSubEstencil);
+   // The colour was just drawn: its writes must reach the texture units.
+-  dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
++  dkcpu::timed(dkcpu::barrierFragment, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image); });
+   ++barreras_fragmentos_;
+   DkImageView vista;
+   dkImageViewDefaults(&vista, &profundidad.imagen);
+@@ -1554,19 +1567,23 @@ ImagenDk* RenderDk::DestinoProfundidad(uint32_t base, uint32_t formato, uint32_t
+ // same width and kind, whose rows down plus that height make its height, is that texture at those rows: `base` becomes
+ // the texture's base and `filas` the rows down. nullptr if there is none.
+ RenderDk::Resuelta* RenderDk::BandaDe(uint32_t& base, uint32_t ancho, uint32_t alto_destino, uint32_t pitch,
+-                                      bool profundidad, uint32_t& filas) {
++                                      bool profundidad, uint32_t& filas, bool r8) {
+   static const bool bandas_profundidad = REXCVAR_GET(deko_bandas_profundidad);
+   if (profundidad && !bandas_profundidad) {
+     return nullptr;
+   }
+-  const uint64_t fila_baldosas = uint64_t((pitch + 31) / 32) * 4096;  // 32 rows of 4-byte texels
++  if (!pitch) return nullptr;
++  // R8 base offsets repeat on a 128-row boundary, not every 32 rows.
++  const uint32_t rows = r8 ? 128 : 32;
++  const uint64_t fila_baldosas = uint64_t((pitch + 31) / 32) * 4096;
+   for (auto& [b, r] : resueltas_) {
+-    if (b >= base || r.imagen.profundidad != profundidad || r.imagen.ancho != ancho) {
++    if (b >= base || r.imagen.profundidad != profundidad || r.imagen.ancho != ancho ||
++        (r.imagen.formato == DkImageFormat_R8_Unorm) != r8) {
+       continue;
+     }
+     const uint64_t d = base - b;
+-    if (d % fila_baldosas == 0 && (d / fila_baldosas) * 32 + alto_destino == r.imagen.alto) {
+-      filas = uint32_t(d / fila_baldosas) * 32;
++    if (d % fila_baldosas == 0 && (d / fila_baldosas) * rows + alto_destino == r.imagen.alto) {
++      filas = uint32_t(d / fila_baldosas) * rows;
+       base = b;
+       ++bandas_resueltas_;
+       return &r;
+@@ -1582,7 +1599,9 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+     return nullptr;
+   }
+   static const bool con_flotantes = REXCVAR_GET(deko_destinos_flotantes);
+-  const DkImageFormat formato_host = profundidad                                ? DkImageFormat_Z24S8
++  const bool r8 = !profundidad && formato == uint32_t(xenos::ColorFormat::k_8);
++  const DkImageFormat formato_host = r8                                         ? DkImageFormat_R8_Unorm
++                                     : profundidad                                ? DkImageFormat_Z24S8
+                                      : con_flotantes && CopiaFlotante(formato) ? DkImageFormat_RGBA16_Float
+                                                                                 : DkImageFormat_RGBA8_Unorm;
+   if (auto it = resueltas_.find(base); it != resueltas_.end()) {
+@@ -1601,7 +1620,8 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+       frontal_.pendiente = false;  // its texture moves: nothing to copy into
+     }
+     const bool era_profundidad = r.imagen.formato == DkImageFormat_Z24S8;
+-    const uint64_t aparte = ClaveOtra(base, r.imagen.ancho, r.imagen.alto, era_profundidad);
++    const uint64_t aparte = ClaveOtra(base, r.imagen.ancho, r.imagen.alto, era_profundidad,
++                                        r.imagen.formato == DkImageFormat_R8_Unorm);
+     if (auto viejo = resueltas_otras_.find(aparte); viejo != resueltas_otras_.end()) {
+       DestruirImagen(viejo->second.imagen);  // its memory is only reused after the fence of this slot
+       resueltas_otras_.erase(viejo);
+@@ -1609,7 +1629,7 @@ RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uin
+     resueltas_otras_.emplace(aparte, std::move(r));
+     resueltas_.erase(it);
+     SombraMinimoResueltaEscrita(base);
+-    if (auto vuelta = resueltas_otras_.find(ClaveOtra(base, ancho, alto, profundidad));
++    if (auto vuelta = resueltas_otras_.find(ClaveOtra(base, ancho, alto, profundidad, r8));
+         vuelta != resueltas_otras_.end() && vuelta->second.imagen.formato == formato_host) {
+       Resuelta& de_vuelta = resueltas_.emplace(base, std::move(vuelta->second)).first->second;
+       resueltas_otras_.erase(vuelta);
+@@ -1660,8 +1680,28 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion) {
+   return &it->second.imagen;
+ }
+ 
+-const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto) {
++const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, uint32_t alto, uint32_t formato_fetch) {
+   const ImagenDk* actual = TexturaResuelta(direccion);
++  using TF = xenos::TextureFormat;
++  const auto fetch = static_cast<TF>(formato_fetch);
++  bool r8 = fetch == TF::k_8 || fetch == TF::k_8_A;
++  // Color and depth resolves can share a base, even at identical dimensions.
++  // Prefer an exact written alternate over the opposite class before size fallback.
++  const bool depth = fetch == TF::k_24_8 || fetch == TF::k_24_8_FLOAT;
++  if ((depth || fetch == TF::k_8_8_8_8) && actual && actual->profundidad != depth &&
++      actual->formato != DkImageFormat_R8_Unorm && !resueltas_otras_.empty()) {
++    const auto it = resueltas_otras_.find(ClaveOtra(direccion, ancho, alto, depth, false));
++    if (it != resueltas_otras_.end() && it->second.escrita && it->second.formato_guest == formato_fetch) {
++      return &it->second.imagen;
++    }
++  }
++  // Preserve the old lookup for addresses without a matching k_8 resolve.
++  if (r8 && (!actual || actual->formato != DkImageFormat_R8_Unorm)) {
++    const auto it = resueltas_otras_.find(ClaveOtra(direccion, ancho, alto, false, true));
++    if (it != resueltas_otras_.end() && it->second.escrita) return &it->second.imagen;
++    r8 = false;
++  }
++  if (!r8 && actual && actual->formato == DkImageFormat_R8_Unorm) actual = nullptr;
+   if (resueltas_otras_.empty() || (actual && actual->ancho == ancho && actual->alto == alto)) {
+     return actual;
+   }
+@@ -1676,7 +1716,8 @@ const ImagenDk* RenderDk::TexturaResuelta(uint32_t direccion, uint32_t ancho, ui
+     considerar(*actual);
+   }
+   for (const auto& [clave, r] : resueltas_otras_) {
+-    if (uint32_t(clave) == direccion && r.escrita && r.imagen.formato != DkImageFormat_Z24S8) {
++    if (uint32_t(clave) == direccion && r.escrita && r.imagen.formato != DkImageFormat_Z24S8 &&
++        (r.imagen.formato == DkImageFormat_R8_Unorm) == r8) {
+       considerar(r.imagen);
+     }
+   }
+@@ -1817,21 +1858,29 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+   if (copiar) {
+     const uint32_t info_destino = reg.rb_copy_dest_info;
+     const uint32_t formato_destino = (info_destino >> 7) & 0x3F;
++    const bool r8 = formato_destino == uint32_t(xenos::ColorFormat::k_8);
++    if (r8) ++r8_requests_;
+     Resuelta* resuelta = nullptr;
+     uint32_t dx = 0, dy = 0;
+     uint32_t base_resuelta = 0;
+     if ((info_destino >> 3) & 0x1) {
+       Rechazar(3, "copia a textura 3D o array: todavia no");
+-    } else if (!CopiaComoRgba8(formato_destino)) {
++    } else if (r8 && (((info_destino >> 13) & 7) != uint32_t(xenos::SurfaceNumberFormat::kUnsignedRepeatingFraction) ||
++                      (info_destino & 7) > uint32_t(xenos::Endian128::k8in128) ||
++                      (info_destino & (1u << 24)) || !vs_salida_valido_ || !fs_copia_color_valido_)) {
++      ++r8_unsupported_;
++      r8_info_ = info_destino;
++      Rechazar(302, "k_8 requiere UNORM sin intercambio y copia 3D");
++    } else if (!CopiaComoRgba8(formato_destino) && !r8) {
+       Rechazar(300 + formato_destino, "formato de copia todavia no soportado");
+     } else {
+       const uint32_t pitch_destino = reg.rb_copy_dest_pitch & 0x3FFF;
+       const uint32_t alto_destino = (reg.rb_copy_dest_pitch >> 16) & 0x3FFF;
+-      // 4 bytes per texel: the base in multiples of 32 texels (GetResolveInfo).
+-      const uint32_t base_x = uint32_t(x0) & ~uint32_t(31);
+-      const uint32_t base_y = uint32_t(y0) & ~uint32_t(31);
+-      const uint32_t base = reg.rb_copy_dest_base + uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y),
+-                                                                                     pitch_destino, 2));
++      const uint32_t log_bpp = r8 ? 0 : 2;
++      const uint32_t base_x = uint32_t(x0) & (~0u << xenos::GetTextureTiledXBaseGranularityLog2(false, log_bpp));
++      const uint32_t base_y = uint32_t(y0) & (~0u << xenos::GetTextureTiledYBaseGranularityLog2(false, log_bpp));
++      const uint32_t base = reg.rb_copy_dest_base +
++          uint32_t(DesplazamientoMosaico2D(int32_t(base_x), int32_t(base_y), pitch_destino, log_bpp));
+       dx = uint32_t(x0) - base_x;
+       dy = uint32_t(y0) - base_y;
+       base_resuelta = base & 0x1FFFFFFF;
+@@ -1844,7 +1893,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       const uint32_t ancho_textura =
+           x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
+       uint32_t filas_banda = 0;
+-      if ((resuelta = BandaDe(base_resuelta, ancho_textura, alto_destino, pitch_destino, false, filas_banda))) {
++      if ((resuelta = BandaDe(base_resuelta, ancho_textura, alto_destino, pitch_destino, false, filas_banda, r8))) {
+         dy += filas_banda;  // base_resuelta is now the texture's own
+       }
+       if (!resuelta) {
+@@ -1879,7 +1928,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+       const int32_t modo_copia = bits_7e3 ? kCopia7e3 : desde_7e3 ? kCopia8888A7e3 : kCopiaValor;
+       const bool transforma = bits_7e3 || desde_7e3 || sesgo != 0;
+       static const bool frontal_perezoso = REXCVAR_GET(nfsmw_nativo_frontal_perezoso);
+-      const bool frontal = frontal_perezoso && !frontal_apagado_ && base_resuelta == ultimo_frontal_ && !encoger &&
++      const bool frontal = !r8 && frontal_perezoso && !frontal_apagado_ && base_resuelta == ultimo_frontal_ && !encoger &&
+                            !transforma &&
+                            !se_lee && x0 == 0 && y0 == 0 && dx == 0 && dy == 0 && ancho == resuelta->imagen.ancho &&
+                            alto == resuelta->imagen.alto;
+@@ -1904,6 +1953,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+           // On the 3D engine (a fragment barrier, not the copy engine's full one: 8 of them a menu frame), with the
+           // copy's 7e3 handling and exponent bias as any other resolve. The linear blit only if that cannot be done.
+           if (!Copiar3D(*destino_render, fx0, fy0, w, h, resuelta->imagen, dx, dy, modo_copia, escala, muestras)) {
++            if (r8) return Rechazar(302, "fallo de conversion a k_8");
+             LeerMuestras(*destino_render);
+             MarcarGpu(kGpuCopias);
+             AntesDeTransferir();
+@@ -1945,6 +1995,7 @@ bool RenderDk::Copiar(const RegistrosCopia& reg) {
+         if ((!transforma && encoger) ||
+             !Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0), ancho, alto, resuelta->imagen, dx, dy, modo_copia,
+                       escala)) {
++          if (r8 && (!encoger || transforma)) return Rechazar(302, "fallo de conversion a k_8");
+           MarcarGpu(kGpuCopias);
+           AntesDeTransferir();
+           if (!encoger && !mismo_formato) {
+@@ -2502,16 +2553,18 @@ const ImagenDk* RenderDk::CompaneraSombraCoches(bool capaz, uint32_t ps) {
+ 
+ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, int32_t x0, int32_t y0, uint32_t dx,
+                             uint32_t dy, uint32_t ancho, uint32_t alto) {
++  dkcpu::Timer request_timer{dkcpu::request};
+   const int32_t maximo = REXCVAR_GET(nfsmw_nativo_leer_resueltas_texels);
+   // RGBA8, and RGBA16F: Halo 3 measures its exposure in 16_16_16_16_FLOAT copies that its CPU reads back. Before
+   // these were read back, the CPU read nothing (black scene) or, with 8-bit targets, an 8-bit layout where it
+   // expected 8 bytes of half floats (a white scene).
+   const bool flotante = imagen.formato == DkImageFormat_RGBA16_Float;
++  const bool r8 = imagen.formato == DkImageFormat_R8_Unorm;
+   if (maximo <= 0 || uint64_t(ancho) * alto > uint64_t(maximo) ||
+-      (imagen.formato != DkImageFormat_RGBA8_Unorm && !flotante)) {
++      (imagen.formato != DkImageFormat_RGBA8_Unorm && !flotante && !r8)) {
+     return;
+   }
+-  const uint32_t bytes_texel = flotante ? 8 : 4;
++  const uint32_t bytes_texel = r8 ? 1 : flotante ? 8 : 4;
+   LecturasRanura& l = lecturas_[trabajo_ % kRanuras];
+   const uint32_t bytes = ancho * alto * bytes_texel;
+   if (l.usados + bytes > kBytesLecturaRanura) {
+@@ -2521,18 +2574,19 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
+     }
+     return;
+   }
++  const auto start_read = deko::AhoraNs();
+   const uint32_t offset = uint32_t(trabajo_ % kRanuras) * kBytesLecturaRanura + l.usados;
+   l.usados += (bytes + 255) & ~255u;
+-  dkMemBlockFlushCpuCache(lectura_bloque_, offset, bytes);  // nothing of it stays in the CPU's cache
++  dkcpu::timed(dkcpu::flushBefore, [&] { return dkMemBlockFlushCpuCache(lectura_bloque_, offset, bytes); });  // nothing of it stays in the CPU's cache
+   const DkImageView vista = VistaCompleta(imagen.imagen);
+   const DkImageRect rect = {dx, dy, 0, ancho, alto, 1};
+   const DkCopyBuf destino = {lectura_gpu_ + offset, ancho * bytes_texel, ancho * bytes_texel * alto};
+   // Into an image of its own on the 3D engine now (what the resolve wrote may be written again in this work), to the
+   // buffer when the work closes (CerrarTrabajo), with the work's other read-backs.
+   LecturaAplazada aplazada{};
+-  if (CrearImagen(aplazada.imagen, DkImageType_2D, imagen.formato, ancho, alto, 1, 1,
+-                  DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine, "lectura de vuelta") &&
+-      Copiar3D(imagen, dx, dy, ancho, alto, aplazada.imagen, 0, 0)) {
++  if (dkcpu::timed(dkcpu::snapshotAlloc, [&] { return CrearImagen(aplazada.imagen, DkImageType_2D, imagen.formato, ancho, alto, 1, 1,
++                  DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine, "lectura de vuelta"); }) &&
++      dkcpu::timed(dkcpu::snapshotDraw, [&] { return Copiar3D(imagen, dx, dy, ancho, alto, aplazada.imagen, 0, 0); })) {
+     aplazada.destino = destino;
+     aplazada.ancho = ancho;
+     aplazada.alto = alto;
+@@ -2543,10 +2597,14 @@ void RenderDk::LeerResuelta(const RegistrosCopia& reg, const ImagenDk& imagen, i
+     }
+     // A transfer like the resolve: the copy engine runs them in order, and CerrarTrabajo waits for it before the fence.
+     AntesDeTransferir();
+-    dkCmdBufCopyImageToBuffer(nucleo_.comandos(), &vista, &rect, &destino, 0);
++    dkcpu::timed(dkcpu::direct, [&] { return dkCmdBufCopyImageToBuffer(nucleo_.comandos(), &vista, &rect, &destino, 0); });
+   }
+   l.pendientes.push_back({offset, reg.rb_copy_dest_base, x0, y0, ancho, alto, reg.rb_copy_dest_pitch & 0x3FFF,
+                           (reg.rb_copy_dest_pitch >> 16) & 0x3FFF, reg.rb_copy_dest_info, bytes_texel});
++  const auto record_dt = deko::AhoraNs() - start_read;
++  readback_record_ns_ += record_dt;
++  dkcpu::accepted.record(record_dt);
++  if (dkcpu::repeated(l.pendientes)) dkcpu::sameDest.record();
+   if (lecturas_hechas_++ == 0) {
+     REXLOG_INFO("[deko3d] lectura de vuelta de texturas resueltas de hasta {} texels (la primera: {:08X}, {}x{})",
+                 maximo, reg.rb_copy_dest_base, ancho, alto);
+@@ -2574,14 +2632,32 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
+     l.usados = 0;
+     return;
+   }
++  const auto start_read = deko::AhoraNs();
+   uint8_t* const fisica = memoria_->TranslatePhysical(0);
+   const auto& tabla = TablaMosaico2DTexel4();
+   for (const LecturaDk& p : l.pendientes) {
+-    dkMemBlockFlushCpuCache(lectura_bloque_, p.offset, p.ancho * p.alto * p.bytes_texel);  // the GPU's, not the cache
++    dkcpu::Timer write_timer{dkcpu::guestWrite};
++    dkcpu::timed(dkcpu::flushAfter, [&] { return dkMemBlockFlushCpuCache(lectura_bloque_, p.offset, p.ancho * p.alto * p.bytes_texel); });  // the GPU's, not the cache
+     const uint8_t* const datos = lectura_cpu_ + p.offset;
+     const bool intercambio = (p.info >> 24) & 0x1;
+     const uint32_t orden_copia = p.info & 0x7;  // Endian128: 0-3 as xenos::Endian
+     const auto orden = orden_copia <= 3 ? static_cast<xenos::Endian>(orden_copia) : xenos::Endian::k8in32;
++    if (p.bytes_texel == 1) {
++      // Endian128 permutes byte lanes within groups of 1, 2, 4, 8 or 16 bytes.
++      constexpr uint8_t lane[] = {0, 1, 3, 2, 7, 15};
++      if (orden_copia >= std::size(lane)) continue;
++      for (uint32_t y = 0; y < p.alto; ++y) {
++        const uint32_t ty = uint32_t(p.y0) + y;
++        if (p.alto_destino && ty >= p.alto_destino) break;
++        for (uint32_t x = 0; x < p.ancho && uint32_t(p.x0) + x < p.pitch; ++x) {
++          const uint32_t tile = DesplazamientoMosaico2D(p.x0 + int32_t(x), int32_t(ty), p.pitch, 0);
++          const uint64_t addr = uint64_t(p.base & 0x1FFFFFFF) + (tile ^ lane[orden_copia]);
++          if (addr < kMemoriaFisica) fisica[addr] = datos[size_t(y) * p.ancho + x];
++        }
++      }
++      ++lecturas_escritas_;
++      continue;
++    }
+     if (p.bytes_texel == 8) {
+       // 16_16_16_16_FLOAT: R, G, B, A as 16-bit halves in the GPU's order (the host image's), red and blue swapped
+       // with copy_dest_swap, then the copy's byte order on each 32-bit word, as the 8-bit path does with its marked
+@@ -2672,6 +2748,9 @@ void RenderDk::EscribirLecturas(uint32_t ranura) {
+   }
+   l.pendientes.clear();
+   l.usados = 0;
++  const auto write_dt = deko::AhoraNs() - start_read;
++  readback_write_ns_ += write_dt;
++  dkcpu::retiredBatch.record(write_dt);
+ }
+ 
+ void RenderDk::EscribirLecturasTerminadas() {
+@@ -2688,7 +2767,7 @@ void RenderDk::EscribirLecturasTerminadas() {
+       continue;
+     }
+     // The open work's are not submitted yet: its slot's fence is still the previous use's.
+-    if ((nucleo_.TrabajoAbierto() && l.trabajo == trabajo_) || !nucleo_.TrabajoTerminado(l.trabajo)) {
++    if ((nucleo_.TrabajoAbierto() && l.trabajo == trabajo_) || !dkcpu::timed(dkcpu::readPoll, [&] { return nucleo_.TrabajoTerminado(l.trabajo); })) {
+       break;  // a newer one must not be written before this one
+     }
+     EscribirLecturas(ranura);
+@@ -2875,7 +2954,7 @@ bool RenderDk::PintarSalida(DkImage& salida, uint32_t ancho_salida, uint32_t alt
+   const uint32_t ranura_tabla = VistaDe(rampa_tabla_, 0x688, 0x688);
+   DkCmdBuf cmd = nucleo_.comandos();
+   // The presenter may still be sampling this image from its previous paint (rex/ui/deko3d/presentador.h).
+-  dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
++  dkcpu::timed(dkcpu::barrierFragment, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image); });
+   const DkImageView vista = VistaCompleta(salida);
+   dkCmdBufBindRenderTarget(cmd, &vista, nullptr);
+   const DkViewport vp = {0.0f, 0.0f, float(ancho_salida), float(alto_salida), 0.0f, 1.0f};
+@@ -3025,6 +3104,7 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
+   } else if (presentador) {
+     const uint32_t w = std::min(ancho ? ancho : ancho_origen, ancho_origen);
+     const uint32_t h = std::min(alto ? alto : alto_origen, alto_origen);
++    dkcpu::Timer refresh_timer{dkcpu::refresh};
+     presentador->RefreshGuestOutput(w, h, 1280, 720, [&](rex::ui::Presenter::GuestOutputRefreshContext& c) {
+       llamada = true;
+       auto& contexto = static_cast<ContextoSalidaDeko3d&>(c);
+@@ -3070,7 +3150,10 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
+   if (en_vuelo > 0) {
+     fin_fotogramas_[fotograma_ % 4] = trabajo_;
+     if (fotograma_ >= uint64_t(en_vuelo)) {
+-      nucleo_.EsperarTrabajo(fin_fotogramas_[(fotograma_ - uint64_t(en_vuelo)) % 4], trabajo_);
++      {
++        REX_PATH(rex_path::Scope phase{rex_path::Fence};)
++        nucleo_.EsperarTrabajo(fin_fotogramas_[(fotograma_ - uint64_t(en_vuelo)) % 4], trabajo_);
++      }
+     }
+   }
+   // The memory exports of the works the GPU has done: in guest memory before the game's next frame reads them.
+@@ -3209,7 +3292,7 @@ void RenderDk::EmpaquetarMs(ImagenDk& muestras, ImagenDk& ms, uint32_t filas) {
+   AsegurarTrabajo();
+   AntesDe3D();
+   DkCmdBuf cmd = nucleo_.comandos();
+-  dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);  // what was drawn or copied there, to read
++  dkcpu::timed(dkcpu::barrierFragment, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image); });  // what was drawn or copied there, to read
+   ++barreras_fragmentos_;
+   DkImageView vista;
+   dkImageViewDefaults(&vista, &ms.imagen);
+@@ -3230,7 +3313,7 @@ void RenderDk::DesempaquetarMs(ImagenDk& muestras, ImagenDk& ms, uint32_t filas)
+   AsegurarTrabajo();
+   AntesDe3D();
+   DkCmdBuf cmd = nucleo_.comandos();
+-  dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);  // the pass's draws, to read
++  dkcpu::timed(dkcpu::barrierFragment, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image); });  // the pass's draws, to read
+   ++barreras_fragmentos_;
+   DkImageView vista;
+   dkImageViewDefaults(&vista, &muestras.imagen);
+@@ -3519,6 +3602,7 @@ void RenderDk::InformePeriodico() {
+     informe_bytes_subidos_ = bytes_subidos_;
+     informe_ns_grabando_ = ns_grabando_;
+     informe_lecturas_ = lecturas_escritas_;
++    readback_record_ns_ = readback_write_ns_ = r8_requests_ = r8_unsupported_ = r8_info_ = 0;
+     informe_gpu_ns_ = gpu_ns_;
+     informe_gpu_trabajos_ = gpu_trabajos_;
+     informe_espera_ns_ = nucleo_.NsEsperandoValla();
+@@ -3549,6 +3633,67 @@ void RenderDk::InformePeriodico() {
+     informe_huellas_aplazadas_ = huellas_aplazadas_;
+     informe_texturas_reusadas_ = texturas_reusadas_;
+   };
++  // CPU elapsed totals, inclusive and overlapping. Drain the initial partial interval.
++  std::string cpu_line;
++  auto report_cpu = [&](const char* name, dkcpu::Counter& c) {
++    const auto n = c.calls.exchange(0, std::memory_order_relaxed);
++    const auto ns = c.ns.exchange(0, std::memory_order_relaxed);
++    if (informe_ns_ && (n || ns)) {
++      cpu_line += fmt::format(" {}={}/{:.6f}", name, n, ns / 1e6);
++    }
++  };
++  if (!informe_ns_ || ahora - informe_ns_ >= 10'000'000'000ull) {
++    auto emit_cpu = [&] {
++      if (!cpu_line.empty()) {
++        X360_INFORME("[dkcpu] frames={} calls/total_ms{}", fotograma_ - informe_fotogramas_, cpu_line);
++        cpu_line.clear();
++      }
++    };
++    report_cpu("request", dkcpu::request);
++    report_cpu("accepted", dkcpu::accepted);
++    report_cpu("snapshotAlloc", dkcpu::snapshotAlloc);
++    report_cpu("snapshotDraw", dkcpu::snapshotDraw);
++    report_cpu("flushBefore", dkcpu::flushBefore);
++    report_cpu("direct", dkcpu::direct);
++    report_cpu("deferred", dkcpu::deferred);
++    report_cpu("drain", dkcpu::drain);
++    emit_cpu();
++    report_cpu("guestWrite", dkcpu::guestWrite);
++    report_cpu("flushAfter", dkcpu::flushAfter);
++    report_cpu("retiredBatch", dkcpu::retiredBatch);
++    report_cpu("sameDest", dkcpu::sameDest);
++    report_cpu("capture", dkcpu::capture);
++    report_cpu("captureIdle", dkcpu::captureIdle);
++    emit_cpu();
++    report_cpu("slotFence", dkcpu::slotFence);
++    report_cpu("frameFence", dkcpu::frameFence);
++    report_cpu("poll", dkcpu::poll);
++    report_cpu("readPoll", dkcpu::readPoll);
++    report_cpu("repeatedPoll", dkcpu::repeatedPoll);
++    report_cpu("repeatedWait", dkcpu::repeatedWait);
++    report_cpu("queueIdle", dkcpu::queueIdle);
++    emit_cpu();
++    report_cpu("barrierFull", dkcpu::barrierFull);
++    report_cpu("barrierFragment", dkcpu::barrierFragment);
++    report_cpu("barrierOther", dkcpu::barrierOther);
++    report_cpu("uploadBarrier", dkcpu::uploadBarrier);
++    report_cpu("uiBarrier", dkcpu::uiBarrier);
++    emit_cpu();
++    report_cpu("finish", dkcpu::finish);
++    report_cpu("signal", dkcpu::signal);
++    report_cpu("submit", dkcpu::submit);
++    report_cpu("flush", dkcpu::flush);
++    report_cpu("queueMutex", dkcpu::queueMutex);
++    report_cpu("close", dkcpu::close);
++    emit_cpu();
++    report_cpu("refresh", dkcpu::refresh);
++    report_cpu("consume", dkcpu::consume);
++    report_cpu("paint", dkcpu::paint);
++    report_cpu("acquire", dkcpu::acquire);
++    report_cpu("queueWait", dkcpu::queueWait);
++    report_cpu("present", dkcpu::present);
++    emit_cpu();
++  }
+   if (!informe_ns_) {
+     tomar();
+     return;
+@@ -3561,6 +3706,23 @@ void RenderDk::InformePeriodico() {
+   const double fotogramas = std::max(1.0, double(fotograma_ - informe_fotogramas_));
+   const uint64_t dibujos = dibujados_ - informe_dibujos_;
+   const deko::EstadisticasNucleo n = nucleo_.TomarEstadisticas();
++  auto allocated = [](const auto& targets) {
++    uint64_t bytes = 0;
++    for (const auto& entry : targets) bytes += entry.second.imagen.memoria.bytes;
++    return bytes;
++  };
++  size_t pending_views = 0;
++  for (const auto& slot : descriptores_por_liberar_) pending_views += slot.size();
++  const auto [blocks, pending_bytes] = nucleo_.PendingImageBlocks();
++  X360_INFORME("[deko3d] resolve active={} active_B={} parked={} parked_B={} views={} free={} pending_views={} "
++               "image_high_water={}/{} sampler_slots={}/{} pending_blocks={} pending_B={} readback_record_ms={:.3f} readback_write_ms={:.3f} "
++               "fence_wait_ms={:.3f} k8_requests={} k8_unsupported={} last_unsupported_info={:08X}",
++               resueltas_.size(), allocated(resueltas_), resueltas_otras_.size(), allocated(resueltas_otras_),
++               vistas_.size(), descriptores_libres_.size(), pending_views, siguiente_descriptor_,
++               nucleo_.config().descriptores_imagen, siguiente_sampler_, nucleo_.config().descriptores_sampler,
++               blocks, pending_bytes, readback_record_ns_ / 1e6, readback_write_ns_ / 1e6,
++               (nucleo_.NsEsperandoValla() - informe_espera_ns_) / 1e6,
++               r8_requests_, r8_unsupported_, r8_info_);
+   X360_INFORME(
+       "[deko3d] ultimos {:.0f} s: {:.1f} fotogramas/s, {:.0f} dibujos por fotograma ({} rechazados en total); GPU "
+       "{:.2f} ms por fotograma ({} trabajos medidos); por fotograma: {:.1f} copias, {:.1f} borrados, {:.1f} barreras de transferencia, {:.2f} MB de subida (vertices, "
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index bef958b..743b063 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // nfsmw - deko3d renderer: each draw of the ring. See nfsmw_dk_render.h.
+ //
+ // The decisions are the Vulkan backend's (nfsmw_nativo_dibujos.cpp, Dibujar), ported as they are and in the same
+@@ -12,6 +13,7 @@
+ // that is not there yet draws with the one that keeps every interpolator, while the exact one compiles on the
+ // worker; anything else missing is compiled on the spot and added to the cache, which is saved on the SD card.
+ 
++#include <rex/ui/deko3d/cpu_profile.h>
+ #include <rex/cvar.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/xenos.h>
+@@ -1035,7 +1037,14 @@ static void PintarMagenta(std::string& glsl) {
+ }
+ 
+ RenderDk::InfoShader& RenderDk::InfoDe(const EntradaShader& entrada) {
+-  InfoShader& info = info_shaders_[&entrada];
++  const uint32_t stage = entrada.vertices ? 0u : 1u;
++
++  if (last_info_keys_[stage] != &entrada) {
++    last_info_values_[stage] = &info_shaders_[&entrada];
++    last_info_keys_[stage] = &entrada;
++  }
++
++  InfoShader& info = *last_info_values_[stage];
+   if (!entrada.glsl.empty()) {
+     // Translated at run time: the text says what it reads, and its hash is the DKSH cache key.
+     if (!info.interpoladores_listos) {
+@@ -1112,6 +1121,30 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+   char nombre[64];
+   std::snprintf(nombre, sizeof(nombre), "%s n%u %08X %08X", entrada.vertices ? "VS" : "PS", entrada.numero, espec,
+                 variante);
++
++  auto ac1_dump = [&](const std::string& glsl) {
++    if (glsl.empty()) return;
++
++    char path[256];
++    std::snprintf(
++        path, sizeof(path),
++        "sdmc:/switch/ac1/shader_dump/%s_%016llX_%08X_%08X.glsl",
++        entrada.vertices ? "vert" : "frag",
++        static_cast<unsigned long long>(clave_cache.huella),
++        clave_cache.especializacion,
++        clave_cache.variante);
++
++    if (FILE* f = std::fopen(path, "rb")) {
++      std::fclose(f);
++      return;
++    }
++
++    if (FILE* f = std::fopen(path, "wb")) {
++      std::fwrite(glsl.data(), 1, glsl.size(), f);
++      std::fclose(f);
++    }
++  };
++
+   auto cargar = [&](const std::vector<uint8_t>& dksh) -> const DkShader* {
+     auto shader = std::make_unique<DkShader>();
+     if (!nucleo_.CargarShader(*shader, dksh, nombre)) {
+@@ -1212,6 +1245,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+         DeclararZTemprana(g.glsl);
+       }
+       std::weak_ptr<Bandeja> bandeja = bandeja_;
++      /* AC1 shader dump disabled */
+       compilador_.Encolar(entrada.vertices, std::move(g.glsl), [bandeja, clave_cache](deko::Compilador::Resultado r) {
+         if (const auto b = bandeja.lock()) {
+           std::lock_guard<std::mutex> cerrojo(b->candado);
+@@ -1236,6 +1270,7 @@ const DkShader* RenderDk::ShaderDe(const EntradaShader& entrada, uint32_t especi
+   if (!entrada.vertices && (variante_ps & kVarianteZTemprana)) {
+     DeclararZTemprana(g.glsl);
+   }
++  /* AC1 shader dump disabled */
+   const deko::Compilador::Resultado r = compilador_.Compilar(entrada.vertices, g.glsl);
+   if (!r.ok) {
+     REXLOG_ERROR("[deko3d] {}: uam no lo compila: {}", nombre, r.log);
+@@ -1801,10 +1836,9 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+     }
+     const InfoShader& info = InfoDe(*e);
+     bloque_halo |= (info.ubos >> 3) & 0x1;
+-    for (uint32_t b = 0; b < 16; ++b) {
+-      if (!((info.buffers >> b) & 0x1)) {
+-        continue;
+-      }
++    for (uint32_t pending = info.buffers & 0xFFFFu;
++         pending; pending &= pending - 1) {
++      const uint32_t b = __builtin_ctz(pending);
+       const uint32_t slot = info.slots_vf[b];
+       const uint32_t d0 = r[kRegFetch + slot * 2], d1 = r[kRegFetch + slot * 2 + 1];
+       uint32_t bytes = ((d1 >> 2) & 0xFFFFFF) * 4;
+@@ -2318,10 +2352,15 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       g_.tijera = tijera;
+     }
+   }
++  if (!g_.valido) {
++    g_.n_texturas = 0;
++    g_.indice_valido = false;
++  }
+   if (!g_.valido || entrada != g_.entrada) {
+     dkCmdBufBindVtxAttribState(cmd, entrada->atributos.data(), entrada->n_atributos);
+     dkCmdBufBindVtxBufferState(cmd, entrada->estado_bufers.data(), uint32_t(entrada->enlaces.size()));
+     g_.entrada = entrada;
++    g_.n_vertices = 0;
+   }
+   if (n_texturas && (!g_.valido || n_texturas > g_.n_texturas ||
+                      std::memcmp(texturas.data(), g_.texturas.data(), n_texturas * sizeof(DkResHandle)) != 0)) {
+@@ -2369,8 +2408,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // overwrites them and the GPU reads that command's header as data (the console's GPU method error of 2026-10-09,
+   // HowToDeko3d.md, section 6, item 17). With one buffer, the 5 reserved words leave room for the sixth.
+   for (size_t b = 0; b < entrada->enlaces.size(); ++b) {
++    if (b < g_.n_vertices && bufers[b].addr == g_.vertices[b].addr &&
++        bufers[b].size == g_.vertices[b].size) {
++      continue;
++    }
+     dkCmdBufBindVtxBuffers(cmd, uint32_t(b), &bufers[b], 1);
++    g_.vertices[b] = bufers[b];
+   }
++  g_.n_vertices = uint32_t(entrada->enlaces.size());
+   cortar_etapa(3);
+   DkGpuAddr dir_indices = 0;
+   if (con_indices) {
+@@ -2392,7 +2437,12 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       }
+       dir_indices = s.gpu;
+     }
+-    dkCmdBufBindIdxBuffer(cmd, indices_de_16 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32, dir_indices);
++    if (!g_.indice_valido || g_.indice_gpu != dir_indices || g_.indice_16 != indices_de_16) {
++      dkCmdBufBindIdxBuffer(cmd, indices_de_16 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32, dir_indices);
++      g_.indice_gpu = dir_indices;
++      g_.indice_16 = indices_de_16;
++      g_.indice_valido = true;
++    }
+   }
+   cortar_etapa(4);
+   static const bool por_diferencias = REXCVAR_GET(nfsmw_dk_constantes_por_diferencias);
+@@ -2679,7 +2729,7 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       }
+       if (marcar) {
+         if (barrera) {
+-          dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
++          dkcpu::timed(dkcpu::barrierFull, [&] { return dkCmdBufBarrier(cmd, DkBarrier_Full, 0); });
+         }
+         dkCmdBufReportCounter(cmd, DkCounter_Timestamp, marca_vez);
+       }
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 0892df9..316e449 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -515,7 +515,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   const uint32_t swizzle = (f[3] >> 1) & 0xFFF;
+   const uint32_t base = (f[1] >> 12) << 12;
+   if (!cubo && !volumen && !apilada) {
+-    if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF, (f[2] & 0x1FFF) + 1, ((f[2] >> 13) & 0x1FFF) + 1)) {
++    if (const ImagenDk* resuelta = TexturaResuelta(base & 0x1FFFFFFF, (f[2] & 0x1FFF) + 1,
++                                                       ((f[2] >> 13) & 0x1FFF) + 1, f[1] & 63)) {
+       // Resolved textures report their size like any other (without it the shadow PCF taps collapse).
+       ancho_out = resuelta->ancho;
+       alto_out = resuelta->alto;
+@@ -526,6 +527,9 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       }
+       // The emulation's copy swaps channels in memory (copy_dest_swap) and the fetch swizzle undoes it; here the copy
+       // is image to image, so the swap goes into the host channels.
++      if (resuelta->formato == DkImageFormat_R8_Unorm) {
++        return VistaDe(*resuelta, swizzle, kSwizzleRRRR);  // Same linear view as a memory-backed k_8.
++      }
+       return VistaDe(*resuelta, swizzle, resuelta->intercambio_rb ? kSwizzleBGRA : kSwizzleRGBA, gamma);
+     }
+   }
+@@ -554,7 +558,25 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+   const uint64_t zancada_cara =
+       (uint64_t((pitch_bloques + 31) & ~uint32_t(31)) * tf.bytes * ((bloques_y + 31) & ~uint32_t(31)) + 4095) &
+       ~uint64_t(4095);
+-  const uint32_t claves[5] = {f[0] & 0xFFC003FC, f[1], f[2], (f[4] >> 2) & 0xFF, (f[5] >> 9) | (apilada ? 1u << 31 : 0u)};
++  static const bool cache_mipmaps =
++      REXCVAR_GET(nfsmw_nativo_mipmaps);
++
++  const uint32_t mip_key =
++      cache_mipmaps ? ((f[4] >> 2) & 0xFF) : 0u;
++
++  // With min=max=0 no mip address participates in reads. Keep packed-base,
++  // dimension and reserved bits. Do not canonicalize active mip chains.
++  const uint32_t layout = mip_key ? f[5] : (f[5] & ~0x1FFFF000u);
++  const uint32_t layout_key =
++      cache_mipmaps ? (layout >> 9) : ((f[5] >> 9) & 0x3u);
++
++  const uint32_t claves[5] = {
++      f[0] & 0xFFC003FC,
++      f[1],
++      f[2],
++      mip_key,
++      layout_key | (apilada ? 1u << 31 : 0u)
++  };
+   const uint64_t clave = XXH3_64bits(claves, sizeof(claves));
+ 
+   // Mip levels with the rules of GetSubresourcesFromFetchConstant: no mip address, no mips; the maximum clamped to the
+@@ -639,7 +661,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+           Avisar(32, "no se pudo crear una textura");
+           return VaciaDe(tipo_shader);
+         }
+-        cubo_resuelto.bytes = uint64_t(ancho) * alto * 4 * 6;
++        cubo_resuelto.bytes = cubo_resuelto.imagen.memoria.bytes;
+         bytes_texturas_ += cubo_resuelto.bytes;
+         ++texturas_creadas_;
+         REXLOG_INFO("[deko3d] cubo {:08X} {}x{} con sus caras resueltas", base, ancho, alto);
+@@ -692,11 +714,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       Avisar(32, "no se pudo crear una textura");
+       return VaciaDe(tipo_shader);
+     }
+-    for (uint32_t n = 0; n < niveles; ++n) {
+-      textura.bytes += uint64_t((std::max(ancho_host >> n, 1u) + tf.bloque - 1) / tf.bloque) *
+-                       ((std::max(alto_host >> n, 1u) + tf.bloque - 1) / tf.bloque) * tf.bytes * capas *
+-                       (fondo ? fondo : 1);
+-    }
++    // Charge the host layout including expansion, levels and allocator rounding.
++    textura.bytes = textura.imagen.memoria.bytes;
+     bytes_texturas_ += textura.bytes;
+     ++texturas_creadas_;
+     if (texturas_creadas_ <= 48) {
+@@ -726,13 +745,15 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+     }
+   }
+   if (textura.fotograma == fotograma_) {
+-    return listo();  // already checked this frame
++    return textura.con_contenido ? listo() : VaciaDe(tipo_shader);
+   }
+   if (textura.con_contenido && fotograma_ < textura.siguiente) {
+     return listo();
+   }
+   textura.fotograma = fotograma_;
+   textura.serie_export = export_serie_;
++  // A failed read or reservation must leave the last recorded hash intact.
++  uint64_t huella_pendiente = textura.huella_cruda;
+   // 2D and cubemaps: the guest bytes are fingerprinted before untiling; unchanged, nothing to do.
+   if (!volumen) {
+     const uint32_t log2_bloque = Log2Bytes(tf.bytes);
+@@ -859,7 +880,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       }
+       textura.muestra_valida = false;  // new content: its sample is taken at the next whole check
+       textura.muestras_seguidas = 0;
+-      textura.huella_cruda = huella;
++      huella_pendiente = huella;
+     }
+   }
+   // Every level, layer after layer, untiled and in host byte order.
+@@ -890,7 +911,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       textura.siguiente = fotograma_ + textura.intervalo;
+       return listo();
+     }
+-    textura.huella_cruda = huella;
++    huella_pendiente = huella;
+   } else {
+     for (uint32_t c = 0; c < (leer_base ? capas : 0u); ++c) {
+       if (!LeerNivel(dir_base + c * zancada_cara, mosaico, pitch_bloques,
+@@ -919,8 +940,8 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+                            temporal_.data() + desplazamiento_nivel[n] + bytes_capa_nivel[n] * c);
+       }
+       if (fuera) {
+-        Avisar(39, "nivel de mip fuera de la memoria: se queda a cero");
+-        break;
++        Avisar(39, "nivel de mip fuera de la memoria");
++        return textura.con_contenido ? ranura : VaciaDe(tipo_shader);
+       }
+     }
+   }
+@@ -1027,6 +1048,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+                               volumen ? fondo : capas};
+     dkCmdBufCopyBufferToImage(previos, &origen, &vista, &rect, 0);
+   }
++  textura.huella_cruda = huella_pendiente;
+   textura.con_contenido = true;
+   textura.intervalo = 1;
+   textura.siguiente = fotograma_ + 1;
+diff --git a/include/rex/perf/path_profile.h b/include/rex/perf/path_profile.h
+new file mode 100644
+index 0000000..d2559e2
+--- /dev/null
++++ b/include/rex/perf/path_profile.h
+@@ -0,0 +1,189 @@
++#pragma once
++// Set on every C++ translation unit of an isolated build. No target code by default.
++#if defined(REX_PATH_PROFILE) && REX_PATH_PROFILE && (defined(__SWITCH__) || defined(REX_PATH_TEST))
++#define REX_PATH(...) __VA_ARGS__
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++namespace rex_path {
++using U = std::uint64_t;
++using A = std::atomic<U>;
++constexpr auto relaxed = std::memory_order_relaxed;
++static_assert(A::is_always_lock_free);
++#ifdef REX_PATH_TEST
++U now();
++U tid();
++U cpu();
++#else
++inline U now() { return armGetSystemTick(); }
++inline U tid() {
++  u64 id = 0;
++  return R_SUCCEEDED(svcGetThreadId(&id, CUR_THREAD_HANDLE)) ? id : 0;
++}
++inline U cpu() {
++  u64 t = 0;
++  return R_SUCCEEDED(svcGetInfo(&t, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX))
++             ? t : UINT64_MAX;
++}
++#endif
++struct Metric {
++  A n{}, total{}, high{};
++  void add(U v = 1) {
++    total.fetch_add(v, relaxed);
++    n.fetch_add(1, relaxed);
++    U old = high.load(relaxed);
++    while (old < v && !high.compare_exchange_weak(old, v, relaxed)) {}
++  }
++  void print(FILE* f, const char* name) const {
++    auto count = n.load(relaxed);
++    if (count) std::fprintf(f, " %s=%llu/%llu/%llu", name, (unsigned long long)count,
++        (unsigned long long)total.load(relaxed), (unsigned long long)high.load(relaxed));
++  }
++};
++struct Timer {
++  Metric& m;
++  U begin = now();
++  ~Timer() { m.add(now() - begin); }
++};
++struct alignas(64) Worker {
++  A cpuTicks{}, id{}, parent{}, entry{}, caller{}, stack{}, guest{}, start{}, role{}, dispatch{};
++  Metric block, multi, edge, late, queue;
++};
++inline Worker workers[192]{};
++inline Metric uamTime, uamDepth, uamQueue, lost, pauseFailed, contextFailed, samplesFull;
++inline Worker* find(U id, bool create) {
++  if (!id) return nullptr;
++  for (auto& w : workers) {
++    U key = w.id.load(relaxed);
++    if (!key && create && w.id.compare_exchange_strong(key, id, relaxed)) return &w;
++    if (key == id) return &w;
++  }
++  return nullptr;
++}
++inline Worker& self() {
++  static thread_local Worker* w = find(tid(), true);
++  static Worker overflow;
++  if (!w) { lost.add(); return overflow; }
++  return *w;
++}
++inline void created(U id, U entry, U caller, U stack) {
++  if (auto* w = find(id, true)) {
++    w->entry.store(entry, relaxed);
++    w->caller.store(caller, relaxed);
++    w->stack.store(stack, relaxed);
++    w->parent.store(tid(), relaxed);
++  } else lost.add();
++}
++inline void wake(U begin, U edge, U end) {
++  if (begin < edge && edge <= end) self().edge.add(end - edge);
++}
++inline void poll(U start, U requested, U end) {
++  if (end >= start && end - start > requested) self().late.add(end - start - requested);
++  else self().late.add(0);
++}
++// Phases partition command-worker wall ticks. Split a live phase on each completed submission.
++enum Phase { Other, Empty, Decode, RegWait, Prepare, Draw, Copy, Swap, Fence, Submit, Count };
++inline constexpr const char* labels[Count] = {
++  "other","empty","decode","regwait","prepare","draw","copy","swap","fence","submit"};
++struct Span { U t[Count]{}; U wall{}, running{}; bool valid{}, cpuValid{}; };
++struct Timeline {
++  Phase current = Other;
++  U last{}, begin{}, firstCpu{};
++  Span span{};
++  void cut(U t) {
++    if (last) span.t[current] += t - last;
++    last = t;
++  }
++  Span finish(U t, U c) {
++    cut(t);
++    Span result = span;
++    result.valid = begin && t >= begin;
++    result.wall = result.valid ? t - begin : 0;
++    result.cpuValid = result.valid && c != UINT64_MAX && firstCpu <= c;
++    result.running = result.cpuValid ? c - firstCpu : 0;
++    firstCpu = c;
++    begin = t;
++    span = {};
++    return result;
++  }
++};
++inline thread_local Timeline line{};
++struct Scope {
++  Phase prev;
++  explicit Scope(Phase next) : prev(line.current) { line.cut(now()); line.current = next; }
++  ~Scope() { line.cut(now()); line.current = prev; }
++};
++struct Group {
++  Metric gapNs, wall, running, phase[Count];
++  void add(U ns, const Span& s) {
++    gapNs.add(ns);
++    wall.add(s.wall);
++    if (s.cpuValid) running.add(s.running);
++    for (int i = 0; i < Count; ++i) phase[i].add(s.t[i]);
++  }
++};
++inline Group groups[3];
++inline Metric invalidPair, allGapNs, batchWords, packetBatch, headerTicks, draws, swaps,
++              xmaReady, xmaScan, xmaVisited, xmaHits, xmaIdle, xmaPending, xmaWork, reportCost;
++inline thread_local U packets{};
++inline U queuedWords(U read, U write, U words) {
++  return words ? (write - read) & (words - 1) : 0;
++}
++struct Jobs {
++  struct Slot { U seq{}, owner{}; Span span{}; } slots[3]{};
++  U previous{}, owner{};
++  void submitted(U seq) {
++    const auto id = self().id.load(relaxed);
++    const auto c = cpu();
++    slots[seq % 3] = {seq, id, line.finish(now(), c)};
++  }
++  void retire(unsigned index, U ns, bool valid) {
++    auto& s = slots[index];
++    if (valid) allGapNs.add(ns);
++    if (valid && s.owner && s.owner == owner && previous && s.seq == previous + 1 && s.span.valid)
++      groups[ns >= 100000000 ? 2 : ns >= 10000000 ? 1 : 0].add(ns, s.span);
++    else invalidPair.add();
++    previous = s.seq;
++    owner = s.owner;
++    s = {};
++  }
++};
++inline void report(FILE* f, U hz, U base, U limit) {
++  Timer cost{reportCost};
++  auto offset = [=](U v) { return (unsigned long long)(v >= base && v < limit ? v - base : 0); };
++  std::fprintf(f, "\n[path] tick=%llu hz=%llu", (unsigned long long)now(), (unsigned long long)hz);
++#define REX_PATH_PRINT(name) name.print(f, #name)
++  REX_PATH_PRINT(uamTime); REX_PATH_PRINT(uamDepth); REX_PATH_PRINT(uamQueue);
++  REX_PATH_PRINT(lost); REX_PATH_PRINT(pauseFailed); REX_PATH_PRINT(contextFailed);
++  REX_PATH_PRINT(samplesFull); REX_PATH_PRINT(invalidPair); REX_PATH_PRINT(allGapNs);
++  REX_PATH_PRINT(batchWords); REX_PATH_PRINT(packetBatch); REX_PATH_PRINT(headerTicks);
++  REX_PATH_PRINT(draws); REX_PATH_PRINT(swaps); REX_PATH_PRINT(reportCost);
++  std::fprintf(f, "\n[path-xma]");
++  REX_PATH_PRINT(xmaReady); REX_PATH_PRINT(xmaScan); REX_PATH_PRINT(xmaVisited);
++  REX_PATH_PRINT(xmaHits); REX_PATH_PRINT(xmaIdle); REX_PATH_PRINT(xmaPending); REX_PATH_PRINT(xmaWork);
++#undef REX_PATH_PRINT
++  for (unsigned i = 0; i < 3; ++i) {
++    auto& g = groups[i];
++    std::fprintf(f, "\n[path-gap] bin=%u", i);
++    g.gapNs.print(f,"ns"); g.wall.print(f,"wall"); g.running.print(f,"cpu");
++    for (int j = 0; j < Count; ++j) g.phase[j].print(f,labels[j]);
++  }
++  for (auto& w : workers) {
++    if (!w.id.load(relaxed)) continue;
++    auto value = [](A& a) { return (unsigned long long)a.load(relaxed); };
++    std::fprintf(f, "\n[path-worker] tid=%llu parent=%llu entry=+%llx caller=+%llx stack=%llu role=%llu guest=%llx start=%llx dispatch=%llx",
++      value(w.id),value(w.parent),offset(value(w.entry)),offset(value(w.caller)),value(w.stack),
++      value(w.role),value(w.guest),value(w.start),value(w.dispatch));
++    std::fprintf(f, " cpuTicks=%llu", value(w.cpuTicks));
++    w.block.print(f,"block"); w.multi.print(f,"multi"); w.edge.print(f,"edge");
++    w.late.print(f,"late"); w.queue.print(f,"published");
++  }
++  std::fputc('\n', f);
++}
++}  // namespace rex_path
++#else
++#define REX_PATH(...)
++#endif
+diff --git a/include/rex/thread/switch_sync_profile.h b/include/rex/thread/switch_sync_profile.h
+new file mode 100644
+index 0000000..e09254d
+--- /dev/null
++++ b/include/rex/thread/switch_sync_profile.h
+@@ -0,0 +1,27 @@
++#pragma once
++#if defined(__SWITCH__)
++#include <atomic>
++#include <cstdint>
++#include <switch/arm/counter.h>
++
++namespace rex::sync_profile {
++enum Metric { Lookup, AcquireTicks, Slow, SlowTicks, Spins, Failed, Blocks, BlockTicks,
++              Polls, EventWakes, WakeTicks, SpinProbes, SpinTicks, SpinAcquired, Count };
++static_assert(std::atomic<uint64_t>::is_always_lock_free);
++// Static storage survives worker exit. Wraparound only shares a counter shard.
++struct alignas(64) Shard { std::atomic<uint64_t> value[Count]{}; };
++inline Shard shards[64]{};
++inline std::atomic<unsigned> next{0};
++inline void add(Metric m, uint64_t n = 1) {
++  static thread_local const unsigned slot = next.fetch_add(1, std::memory_order_relaxed) % 64;
++  shards[slot].value[m].fetch_add(n, std::memory_order_relaxed);
++}
++inline void spins(unsigned attempts, unsigned failed, unsigned probes, uint64_t ticks) {
++  if (probes) add(SpinProbes, probes);
++  add(SpinTicks, ticks);
++  if (attempts != failed) add(SpinAcquired);
++  if (attempts) add(Spins, attempts);
++  if (failed) add(Failed, failed);
++}
++}  // namespace rex::sync_profile
++#endif
+diff --git a/include/rex/ui/deko3d/cpu_profile.h b/include/rex/ui/deko3d/cpu_profile.h
+new file mode 100644
+index 0000000..4a91900
+--- /dev/null
++++ b/include/rex/ui/deko3d/cpu_profile.h
+@@ -0,0 +1,42 @@
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <rex/ui/deko3d/nucleo.h>
++
++namespace rex::dkcpu {
++struct Counter {
++  std::atomic<uint64_t> calls{0}, ns{0};
++  void record(uint64_t elapsed = 0) {
++    ns.fetch_add(elapsed, std::memory_order_relaxed);
++    calls.fetch_add(1, std::memory_order_relaxed);
++  }
++};
++static_assert(std::atomic<uint64_t>::is_always_lock_free);
++struct Timer {
++  Counter& dst;
++  uint64_t start = deko3d::AhoraNs();
++  ~Timer() { dst.record(deko3d::AhoraNs() - start); }
++};
++template<class F>
++decltype(auto) timed(Counter& c, F f) {
++  Timer timer{c};
++  return f();
++}
++// This is a destination match only. Contents may have changed between draws.
++template<class V>
++bool repeated(const V& pending) {
++  const auto& p = pending.back();
++  unsigned checked = 0;
++  for (auto i = pending.rbegin() + 1; i != pending.rend() && checked < 16; ++i, ++checked) {
++    if (p.base == i->base && p.x0 == i->x0 && p.y0 == i->y0 && p.ancho == i->ancho &&
++        p.alto == i->alto && p.pitch == i->pitch && p.alto_destino == i->alto_destino &&
++        p.info == i->info && p.bytes_texel == i->bytes_texel) return true;
++  }
++  return false;
++}
++inline Counter request, accepted, deferred, direct, sameDest, flushBefore, flushAfter,
++    snapshotAlloc, snapshotDraw, drain, guestWrite, retiredBatch, capture, captureIdle,
++    slotFence, frameFence, poll, readPoll, repeatedPoll, repeatedWait, queueIdle,
++    barrierFull, barrierFragment, barrierOther, uploadBarrier, uiBarrier, submit, flush,
++    finish, signal, queueMutex, acquire, queueWait, present, refresh, consume, paint, close;
++}  // namespace rex::dkcpu
