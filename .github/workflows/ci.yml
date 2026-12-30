@@ -42,12 +42,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Compile and run diag_format tests
+      - name: Compile and run host-side C tests
         run: |
           mkdir -p build
           gcc -Wall -Wextra -Werror -std=c11 -O2 \
             src/diag_format.c tests/test_diag_format.c -lm -o build/test_diag_format
           ./build/test_diag_format
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/sha256.c src/installer_plan.c tests/test_installer_core.c -o build/test_installer_core
+          ./build/test_installer_core
 
   build-3ds:
     name: Build New 3DS (.3dsx / .cia)

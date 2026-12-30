@@ -4,7 +4,6 @@
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include <sys/statvfs.h>
 
 static void print_mem_line(const char *label, uint64_t used, uint64_t total) {
     char used_s[32];
@@ -15,13 +14,13 @@ static void print_mem_line(const char *label, uint64_t used, uint64_t total) {
 }
 
 static void print_storage_info(void) {
-    struct statvfs st;
-    if (statvfs("sdmc:/", &st) != 0) {
+    FS_ArchiveResource res;
+    if (R_FAILED(FSUSER_GetArchiveResource(&res, SYSTEM_MEDIATYPE_SD))) {
         printf("SD card:   unavailable\n");
         return;
     }
-    uint64_t total = (uint64_t)st.f_blocks * (uint64_t)st.f_frsize;
-    uint64_t avail = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+    uint64_t total = (uint64_t)res.totalClusters * (uint64_t)res.clusterSize;
+    uint64_t avail = (uint64_t)res.freeClusters * (uint64_t)res.clusterSize;
     uint64_t used = (total >= avail) ? (total - avail) : 0;
     char avail_s[32];
     ac3ds_format_bytes(avail, avail_s, sizeof(avail_s));

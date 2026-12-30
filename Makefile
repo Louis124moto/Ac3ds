@@ -26,7 +26,7 @@ APP_AUTHOR      := Ac3ds contributors
 #---------------------------------------------------------------------------------
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS  := -g -Wall -Wextra -O2 -mword-relocations -ffunction-sections -std=c11 \
+CFLAGS  := -g -Wall -Wextra -O2 -mword-relocations -ffunction-sections -std=gnu11 \
            $(ARCH) -D__3DS__ -I$(CURDIR)/src -I$(LIBCTRU)/include
 
 LDFLAGS := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(BUILD)/$(TARGET).map
