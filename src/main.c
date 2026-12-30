@@ -1,9 +1,27 @@
+#include "bench_suite.h"
 #include "diag_format.h"
+#include "installer_plan.h"
 
 #include <3ds.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
+
+#ifndef AC3DS_GIT_COMMIT
+#define AC3DS_GIT_COMMIT "dev"
+#endif
+
+typedef struct bench_results {
+    bool has_run;
+    double int_ms;
+    double f32_ms;
+    double f64_ms;
+    double sha_ms;
+    double sha_mib_s;
+    uint32_t checksum;
+} bench_results_t;
+
+static uint8_t s_sha_scratch[16u * 1024u];
 
 static void print_mem_line(const char *label, uint64_t used, uint64_t total) {
     char used_s[32];
@@ -28,31 +46,47 @@ static void print_storage_info(void) {
     printf("SD free:   %s\n", avail_s);
 }
 
-static double run_cpu_microbench(void) {
-    const uint64_t start = svcGetSystemTick();
-    volatile float acc = 1.0f;
-    for (uint32_t i = 1; i <= 200000u; i++) {
-        acc += (float)(i & 0xFFu) * 0.001953125f;
-        acc *= 0.99999f;
-    }
-    (void)acc;
-    const uint64_t end = svcGetSystemTick();
-    return (double)(end - start) / (double)CPU_TICKS_PER_MSEC;
+static void run_bench_suite(bench_results_t *out) {
+    volatile uint32_t sink_u32 = 0;
+    volatile float sink_f32 = 0.0f;
+    volatile double sink_f64 = 0.0;
+
+    uint64_t t0 = svcGetSystemTick();
+    sink_u32 = ac3ds_bench_int_alu(500000u);
+    uint64_t t1 = svcGetSystemTick();
+
+    sink_f32 = ac3ds_bench_scalar_f32(250000u);
+    uint64_t t2 = svcGetSystemTick();
+
+    sink_f64 = ac3ds_bench_scalar_f64(250000u);
+    uint64_t t3 = svcGetSystemTick();
+
+    /* 16 KiB * 64 passes = 1 MiB SHA-256 */
+    uint32_t sha_ck = ac3ds_bench_sha256_128k(s_sha_scratch, sizeof(s_sha_scratch), 64u);
+    uint64_t t4 = svcGetSystemTick();
+
+    out->int_ms = (double)(t1 - t0) / (double)CPU_TICKS_PER_MSEC;
+    out->f32_ms = (double)(t2 - t1) / (double)CPU_TICKS_PER_MSEC;
+    out->f64_ms = (double)(t3 - t2) / (double)CPU_TICKS_PER_MSEC;
+    out->sha_ms = (double)(t4 - t3) / (double)CPU_TICKS_PER_MSEC;
+    out->sha_mib_s = (out->sha_ms > 0.0) ? (1000.0 / out->sha_ms) : 0.0;
+    out->checksum = sink_u32 ^ sha_ck ^ (uint32_t)sink_f32 ^ (uint32_t)sink_f64;
+    out->has_run = true;
 }
 
 static void draw_diagnostics(PrintConsole *top,
                              bool is_new3ds,
                              const ac3ds_frame_stats_t *stats,
-                             double last_bench_ms) {
+                             const bench_results_t *bench) {
     consoleSelect(top);
     consoleClear();
 
     u32 firm = osGetFirmVersion();
     u32 kern = osGetKernelVersion();
 
-    printf("Ac3ds - New 3DS Technical Baseline\n");
+    printf("Ac3ds Baseline [%s]\n", AC3DS_GIT_COMMIT);
     printf("----------------------------------\n");
-    printf("Hardware:  %s (N3DS speedup req.)\n", is_new3ds ? "New 3DS" : "Old 3DS");
+    printf("Hardware:  %s | Target: GOG 1.02\n", is_new3ds ? "New 3DS" : "Old 3DS");
     printf("FIRM/KERN: %lu.%lu.%lu / %lu.%lu.%lu\n",
            (unsigned long)GET_VERSION_MAJOR(firm),
            (unsigned long)GET_VERSION_MINOR(firm),
@@ -76,21 +110,23 @@ static void draw_diagnostics(PrintConsole *top,
     char vram_s[32];
     ac3ds_format_bytes((uint64_t)linearSpaceFree(), lin_s, sizeof(lin_s));
     ac3ds_format_bytes((uint64_t)vramSpaceFree(), vram_s, sizeof(vram_s));
-    printf("Linear fr: %s\n", lin_s);
-    printf("VRAM free: %s\n", vram_s);
-    printf("\n");
-
+    printf("Linear fr: %s | VRAM: %s\n", lin_s, vram_s);
     print_storage_info();
     printf("\n");
 
-    printf("Frames:    %" PRIu64 "\n", stats->frames);
-    printf("Frame ms:  last %.2f | ema %.2f\n", stats->last_ms, stats->ema_ms);
-    printf("           min %.2f | max %.2f\n", stats->min_ms, stats->max_ms);
-    printf("Approx FPS: %.1f\n", ac3ds_frame_stats_fps(stats));
-    if (last_bench_ms >= 0.0) {
-        printf("CPU bench: %.2f ms (200k FP ops)\n", last_bench_ms);
+    printf("Frames:    %" PRIu64 " | FPS: %.1f\n", stats->frames, ac3ds_frame_stats_fps(stats));
+    printf("Frame ms:  last %.2f ema %.2f\n", stats->last_ms, stats->ema_ms);
+    printf("           min  %.2f max %.2f\n", stats->min_ms, stats->max_ms);
+    printf("\n");
+
+    if (bench->has_run) {
+        printf("ARMv6K Micro-Bench (ck %08lX)\n", (unsigned long)bench->checksum);
+        printf("  INT 500k:  %6.2f ms\n", bench->int_ms);
+        printf("  F32 250k:  %6.2f ms (VFP)\n", bench->f32_ms);
+        printf("  F64 250k:  %6.2f ms (x87 ref)\n", bench->f64_ms);
+        printf("  SHA256 1M: %6.2f ms (%.2f MiB/s)\n", bench->sha_ms, bench->sha_mib_s);
     } else {
-        printf("CPU bench: press A to run\n");
+        printf("ARMv6K Micro-Bench: press A to run\n");
     }
 }
 
@@ -111,14 +147,19 @@ int main(void) {
     consoleSelect(&bottom_console);
     printf("Ac3ds Baseline Controls\n");
     printf("-----------------------\n");
-    printf("A      - Run 200k FP CPU bench\n");
+    printf("A      - Run ARMv6K + SHA256 bench\n");
     printf("SELECT - Refresh diagnostics\n");
     printf("START  - Exit\n");
+    printf("\n");
+    printf("Canonical exe:\n");
+    printf("%s\n", AC3DS_TARGET_EXE_NAME);
+    printf("Size: %llu bytes\n", (unsigned long long)AC3DS_TARGET_EXE_SIZE);
+    printf("Import: sdmc:/3ds/Ac3ds/import/\n");
 
     ac3ds_frame_stats_t stats;
     ac3ds_frame_stats_init(&stats);
 
-    double last_bench_ms = -1.0;
+    bench_results_t bench = {0};
     uint32_t frame_counter = 0;
     uint64_t prev_tick = svcGetSystemTick();
 
@@ -130,10 +171,10 @@ int main(void) {
             break;
         }
         if (kdown & KEY_A) {
-            last_bench_ms = run_cpu_microbench();
-            draw_diagnostics(&top_console, is_new3ds, &stats, last_bench_ms);
+            run_bench_suite(&bench);
+            draw_diagnostics(&top_console, is_new3ds, &stats, &bench);
         } else if ((kdown & KEY_SELECT) || (frame_counter % 30u == 0u)) {
-            draw_diagnostics(&top_console, is_new3ds, &stats, last_bench_ms);
+            draw_diagnostics(&top_console, is_new3ds, &stats, &bench);
         }
 
         gfxFlushBuffers();

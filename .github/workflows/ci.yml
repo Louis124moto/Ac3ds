@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -51,37 +52,70 @@ jobs:
           gcc -Wall -Wextra -Werror -std=c11 -O2 \
             src/sha256.c src/installer_plan.c tests/test_installer_core.c -o build/test_installer_core
           ./build/test_installer_core
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/sha256.c src/installer_plan.c src/install_journal.c src/file_copy.c src/bench_suite.c \
+            tests/test_install_journal.c -o build/test_install_journal
+          ./build/test_install_journal
 
   build-3ds:
-    name: Build New 3DS (.3dsx / .cia)
+    name: Build New 3DS (.3dsx / .smdh / optional .cia)
     runs-on: ubuntu-latest
-    container: devkitpro/devkitarm:latest
+    permissions:
+      contents: write
+    container:
+      image: devkitpro/devkitarm:latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Ensure 3ds-dev is installed
+        run: dkp-pacman -S --needed --noconfirm 3ds-dev
+
+      - name: Compute short commit hash
+        id: meta
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Commit hash: ${SHORT_SHA}"
+
       - name: Print toolchain versions
         run: |
-          arm-none-eabi-gcc --version | head -n 1
-          3dsxtool --version || true
+          /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc --version | head -n 1
           command -v makerom && echo "makerom: available" || echo "makerom: not installed in image"
 
-      - name: Build Ac3ds.3dsx
-        run: make
+      - name: Build Ac3ds.3dsx and Ac3ds.smdh
+        run: |
+          make clean
+          make GIT_COMMIT="${{ steps.meta.outputs.short_sha }}"
+          ls -lh build/Ac3ds.3dsx build/Ac3ds.smdh build/Ac3ds.elf
 
       - name: Build Ac3ds.cia (when makerom is available)
         run: |
           if command -v makerom >/dev/null 2>&1; then
-            make cia
+            make cia GIT_COMMIT="${{ steps.meta.outputs.short_sha }}"
           else
             echo "Skipping .cia packaging: makerom not present in devkitarm image."
           fi
 
-      - name: Upload 3DS artifacts
-        uses: actions/upload-artifact@v4
+      - name: Publish continuous prerelease (ci-latest)
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
         with:
-          name: ac3ds-baseline
-          path: |
+          tag_name: ci-latest
+          name: Continuous Build (main)
+          prerelease: true
+          fail_on_unmatched_files: true
+          body: |
+            Automated New Nintendo 3DS baseline build from `main`.
+
+            - Commit: `${{ github.sha }}` (short: `${{ steps.meta.outputs.short_sha }}`)
+            - CI Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            ## Installation on New Nintendo 3DS
+            1. Download `Ac3ds.3dsx` and `Ac3ds.smdh`.
+            2. Copy both files to `sdmc:/3ds/Ac3ds/` on your microSD card.
+            3. Launch **Ac3ds** from the Homebrew Launcher (Luma3DS) or Azahar/Citra.
+            4. Press `A` to run the ARMv6K + SHA-256 micro-benchmark suite and record the numbers.
+          files: |
             build/Ac3ds.3dsx
-            build/Ac3ds.cia
-          if-no-files-found: warn
+            build/Ac3ds.smdh

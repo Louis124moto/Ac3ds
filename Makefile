@@ -1,73 +1,81 @@
-#---------------------------------------------------------------------------------
-.SUFFIXES:
-#---------------------------------------------------------------------------------
+# Ac3ds - Makefile
+# Reproducible build for devkitARM / libctru (3DSX + SMDH, optional CIA).
 
-ifeq ($(strip $(DEVKITARM)),)
-$(error "Please set DEVKITARM in your environment. export DEVKITARM=<path to>devkitARM")
-endif
+DEVKITPRO ?= /opt/devkitpro
+DEVKITARM ?= $(DEVKITPRO)/devkitARM
+LIBCTRU   ?= $(DEVKITPRO)/libctru
 
-TOPDIR ?= $(CURDIR)
-include $(DEVKITARM)/3ds_rules
-
-#---------------------------------------------------------------------------------
-# TARGET is the name of the output
-#---------------------------------------------------------------------------------
-TARGET      := Ac3ds
-BUILD       := build
-SOURCES     := src
-INCLUDES    := src
+TARGET    ?= Ac3ds
+BUILD     ?= build
 
 APP_TITLE       := Ac3ds
 APP_DESCRIPTION := Native AC1 porting research baseline for New 3DS
 APP_AUTHOR      := Ac3ds contributors
+APP_ICON        := app/icon.png
 
-#---------------------------------------------------------------------------------
-# Compiler / linker options (ARM11 / New 3DS friendly)
-#---------------------------------------------------------------------------------
-ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
-CFLAGS  := -g -Wall -Wextra -O2 -mword-relocations -ffunction-sections -std=gnu11 \
-           $(ARCH) -D__3DS__ -I$(CURDIR)/src -I$(LIBCTRU)/include
+PREFIX    := $(DEVKITARM)/bin/arm-none-eabi-
+CC        := $(PREFIX)gcc
+TOOLS_DIR := $(DEVKITPRO)/tools/bin
+SMDHTOOL  := $(TOOLS_DIR)/smdhtool
+TOOL_3DSX := $(TOOLS_DIR)/3dsxtool
 
-LDFLAGS := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(BUILD)/$(TARGET).map
-LIBS    := -lctru -lm
+SRCS := $(wildcard src/*.c)
+OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
+DEPS := $(OBJS:.o=.d)
 
-#---------------------------------------------------------------------------------
-# Build targets
-#---------------------------------------------------------------------------------
-CFILES   := $(foreach dir,$(SOURCES),$(wildcard $(dir)/*.c))
-OFILES   := $(addprefix $(BUILD)/,$(notdir $(CFILES:.c=.o)))
-LIBPATHS := -L$(LIBCTRU)/lib
+ELF  := $(BUILD)/$(TARGET).elf
+SMDH := $(BUILD)/$(TARGET).smdh
+3DSX := $(BUILD)/$(TARGET).3dsx
+MAP  := $(BUILD)/$(TARGET).map
 
-.PHONY: all clean cia
+ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+INCLUDES := -Isrc -I$(LIBCTRU)/include
+DEFINES  := -D__3DS__ -DAC3DS_GIT_COMMIT=\"$(GIT_COMMIT)\"
 
-all: $(BUILD)/$(TARGET).3dsx
+CFLAGS   := -std=gnu11 -O2 -g -Wall -Wextra -mword-relocations \
+            -ffunction-sections $(ARCH) $(INCLUDES) $(DEFINES)
+DEPFLAGS := -MMD -MP
+LDFLAGS  := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(MAP) -L$(LIBCTRU)/lib
+LIBS     := -lctru -lm
+
+.PHONY: all clean check-env cia
+
+all: check-env $(3DSX) $(SMDH)
+
+check-env:
+	@test -x "$(CC)" || (echo "ERROR: Compiler not found at $(CC). Check DEVKITPRO/DEVKITARM." && exit 1)
+	@test -d "$(LIBCTRU)/include" || (echo "ERROR: libctru not found at $(LIBCTRU). Install 3ds-dev." && exit 1)
+	@test -x "$(SMDHTOOL)" || (echo "ERROR: smdhtool not found at $(SMDHTOOL). Install 3ds-dev." && exit 1)
+	@test -x "$(TOOL_3DSX)" || (echo "ERROR: 3dsxtool not found at $(TOOL_3DSX). Install 3ds-dev." && exit 1)
 
 $(BUILD):
 	@mkdir -p $(BUILD)
 
-$(BUILD)/%.o: $(SOURCES)/%.c | $(BUILD)
-	@echo $(notdir $<)
-	$(CC) -MMD -MP -MF $(BUILD)/$*.d $(CFLAGS) -c $< -o $@
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	@echo "[CC] $<"
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(BUILD)/$(TARGET).elf: $(OFILES)
-	@echo linking $(notdir $@)
-	$(CC) $(LDFLAGS) $(OFILES) $(LIBPATHS) $(LIBS) -o $@
+$(ELF): $(OBJS)
+	@echo "[LD] $@"
+	$(CC) $(LDFLAGS) $(OBJS) $(LIBS) -o $@
 
-$(BUILD)/$(TARGET).smdh: app/icon.png | $(BUILD)
-	smdhtool --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $< $@
+$(SMDH): $(APP_ICON) | $(BUILD)
+	@echo "[SMDH] $@"
+	$(SMDHTOOL) --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $< $@
 
-$(BUILD)/$(TARGET).3dsx: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).smdh
-	3dsxtool $< $@ --smdh=$(BUILD)/$(TARGET).smdh
+$(3DSX): $(ELF) $(SMDH)
+	@echo "[3DSX] $@"
+	$(TOOL_3DSX) $(ELF) $@ --smdh=$(SMDH)
 
-cia: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).smdh
+cia: check-env $(ELF) $(SMDH)
 	@command -v makerom >/dev/null 2>&1 || { echo "error: makerom not found on PATH"; exit 1; }
 	makerom -f cia -o $(BUILD)/$(TARGET).cia -DAPP_ENCRYPTED=false \
-		-rsf app/ac3ds.rsf -elf $(BUILD)/$(TARGET).elf \
-		-icon $(BUILD)/$(TARGET).smdh -target t -exefslogo
+		-rsf app/ac3ds.rsf -elf $(ELF) \
+		-icon $(SMDH) -target t -exefslogo
 
 clean:
-	@echo clean ...
 	@rm -rf $(BUILD)
 
--include $(OFILES:.o=.d)
+-include $(DEPS)
