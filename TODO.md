@@ -20,11 +20,11 @@ This file tracks actual work. Items are not complete until their acceptance crit
 
 ## 2. New 3DS technical baseline
 
-- [ ] Record target SDK/toolchain versions and reproducible build instructions.
-- [ ] Create a minimal native New 3DS homebrew application.
-- [ ] Verify CIA and 3DSX packaging.
-- [ ] Add runtime diagnostics for CPU time, memory, GPU workload, and storage.
-- [ ] Establish emulator and physical-device test procedures.
+- [ ] Record target SDK/toolchain versions and reproducible build instructions (instructions in `docs/NEW3DS_BASELINE.md`; exact `devkitARM`/`libctru` versions to be recorded from first CI build).
+- [ ] Create a minimal native New 3DS homebrew application (`src/main.c` + `Makefile` added; awaiting CI `devkitARM` build verification).
+- [ ] Verify CIA and 3DSX packaging (`3dsx` and `cia` targets + `app/ac3ds.rsf` added; awaiting CI and device verification).
+- [ ] Add runtime diagnostics for CPU time, memory, GPU workload, and storage (`src/diag_format.c` host-tested; `src/main.c` reports CPU tick/EMA/bench, APP/SYS/Linear RAM, VRAM free, SD free; GPU draw workload tracking comes with renderer).
+- [x] Establish emulator and physical-device test procedures (`docs/NEW3DS_BASELINE.md`).
 
 ## 3. AC1 data installation (design before implementation)
 

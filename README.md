@@ -33,12 +33,13 @@ The New 3DS has a constrained ARM11 CPU, memory budget, and PICA200 GPU. Archite
 
 ## Current status
 
-Repository foundation complete (Phase 0). Reference research is documented on isolated `reference/*` branches. No game port, extraction pipeline, renderer, or runtime is implemented yet.
+Repository baseline complete (Phase 0 + Phase 2 minimal skeleton). Reference research is documented on isolated `reference/*` branches. No game port, extraction pipeline, or renderer is implemented yet.
 
 - [TODO.md](TODO.md) — tracked roadmap and Definition of Done
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules and legal constraints
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — third-party license tracking
 - [LICENSE](LICENSE) — MIT License for Ac3ds original code on `main`
 - [docs/TARGET_RELEASE.md](docs/TARGET_RELEASE.md) — canonical AC1 PC target (`GOG 1.02 DX9`)
+- [docs/NEW3DS_BASELINE.md](docs/NEW3DS_BASELINE.md) — New 3DS toolchain, build instructions, diagnostics, and test procedures
 - [docs/REFERENCE_PROJECTS.md](docs/REFERENCE_PROJECTS.md) — isolated reference-project inventory
 - [docs/REUSE_ANALYSIS.md](docs/REUSE_ANALYSIS.md) — New 3DS reuse and license analysis

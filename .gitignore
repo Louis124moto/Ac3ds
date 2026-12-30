@@ -1,0 +1,29 @@
+# Build artifacts (never commit binaries)
+build/
+*.elf
+*.3dsx
+*.cia
+*.smdh
+*.bnr
+*.icn
+*.o
+*.d
+*.map
+*.lst
+test_diag_format
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Proprietary game data (double safeguard alongside CI checks)
+*.exe
+*.dll
+*.forge
+*.bik
+*.pck
+*.xex
+*.iso
+*.rom
+*.i64
+*.idb

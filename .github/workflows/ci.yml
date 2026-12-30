@@ -27,10 +27,58 @@ jobs:
       - name: Run repository hygiene checks
         run: python3 scripts/ci_check.py
 
-      - name: Run host-side tests (when present)
+      - name: Run Python host-side tests (when present)
         run: |
           if [ -d tests ] && find tests -name 'test_*.py' -print -quit | grep -q .; then
             python3 -m unittest discover -s tests -v
           else
             echo "No Python host-side tests yet; skipping."
           fi
+
+  host-tests:
+    name: Host-side C unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile and run diag_format tests
+        run: |
+          mkdir -p build
+          gcc -Wall -Wextra -Werror -std=c11 -O2 \
+            src/diag_format.c tests/test_diag_format.c -lm -o build/test_diag_format
+          ./build/test_diag_format
+
+  build-3ds:
+    name: Build New 3DS (.3dsx / .cia)
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Print toolchain versions
+        run: |
+          arm-none-eabi-gcc --version | head -n 1
+          3dsxtool --version || true
+          command -v makerom && echo "makerom: available" || echo "makerom: not installed in image"
+
+      - name: Build Ac3ds.3dsx
+        run: make
+
+      - name: Build Ac3ds.cia (when makerom is available)
+        run: |
+          if command -v makerom >/dev/null 2>&1; then
+            make cia
+          else
+            echo "Skipping .cia packaging: makerom not present in devkitarm image."
+          fi
+
+      - name: Upload 3DS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ac3ds-baseline
+          path: |
+            build/Ac3ds.3dsx
+            build/Ac3ds.cia
+          if-no-files-found: warn
