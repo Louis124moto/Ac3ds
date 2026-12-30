@@ -1,5 +1,37 @@
 # AC1-NX
 
+
+## Development milestone — 2026-12-30
+
+**Major breakthrough: the previous save-related crash has been overcome in hardware testing!**
+
+### Progress
+- Resolved the previous indirect dispatch failure at `0x82202098` in the tested prototype.
+- Approximately 15–20 minutes of continuous gameplay achieved.
+- Passed the previous save-related termination point.
+- Runtime function registrations increased from 52,592 to 52,593.
+- New experimental compiler, renderer and profiling improvements published.
+
+### Performance observations
+- 19.7 FPS during the latest measured gameplay interval.
+- GPU frame time: 45.18 ms.
+- Performance varies significantly depending on scene complexity.
+
+### Remaining issues
+- Character facial shading artifacts.
+- Severe performance drops in complex laboratory scenes.
+- Rejected draw calls and rendering errors.
+- New indirect dispatch failure at `0x82A2C188`.
+- Long-term stability and save integrity require further testing.
+
+The project remains an experimental early alpha.
+Published patches are development snapshots and are not yet
+a fully verified reproducible hardware build.
+
+[Full milestone report](docs/milestones/2026-12-30.md) |
+[Experimental SDK patches](patches/experimental)
+
+
 Experimental native recompilation of Assassin's Creed
 (2007, Xbox 360) for Nintendo Switch.
 
