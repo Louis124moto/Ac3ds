@@ -181,7 +181,7 @@ uint32_t ac_material_diffuse(ac_pack *p, ac_pack *shared, uint32_t material_id) 
 
 /* ---- entities ----------------------------------------------------------------------------- */
 
-static int placement(const uint8_t *b, size_t n, float m[16]) {
+int ac_entity_placement(const uint8_t *b, size_t n, float m[16]) {
     if (n < 72) return 0;
     for (int i = 0; i < 16; i++) {
         m[i] = ac_rdf(b + 8 + 4 * i);
@@ -205,7 +205,14 @@ static ac_err push(ac_scene *s, const ac_object *o) {
     return AC_OK;
 }
 
-static ac_err entity_body(ac_scene *s, ac_pack *p, const uint8_t *b, size_t n) {
+typedef struct {
+    ac_scene *s;
+    ac_pack *p;
+} scene_loader;
+
+static ac_err entity_body(void *ctx, const uint8_t *b, size_t n) {
+    ac_scene *s = ((scene_loader *)ctx)->s;
+    ac_pack *p = ((scene_loader *)ctx)->p;
     ac_object o;
     memset(&o, 0, sizeof o);
     s->entities++;
@@ -215,7 +222,7 @@ static ac_err entity_body(ac_scene *s, ac_pack *p, const uint8_t *b, size_t n) {
             if (b[v + 4] == 1) drawable = ac_rd32(b + v + 5);
             break;
         }
-    if (!drawable || !placement(b, n, o.m)) { s->without_visual++; return AC_OK; }
+    if (!drawable || !ac_entity_placement(b, n, o.m)) { s->without_visual++; return AC_OK; }
     const ac_resource *r = ac_pack_by_id(p, drawable);
     if (r && r->class_hash == ac_crc32("Mesh")) {
         o.mesh[0] = drawable;
@@ -240,29 +247,36 @@ static ac_err entity_body(ac_scene *s, ac_pack *p, const uint8_t *b, size_t n) {
     return push(s, &o);
 }
 
-ac_err ac_scene_load(ac_scene *s, ac_pack *p) {
+ac_err ac_for_each_entity(ac_pack *p, ac_entity_fn fn, void *ctx) {
     uint32_t entity = ac_crc32("Entity"), group = ac_crc32("EntityGroup");
-    memset(s, 0, sizeof *s);
     for (uint32_t i = 0; i < p->count; i++) {
         const ac_resource *r = &p->res[i];
         if (r->class_hash != entity && r->class_hash != group) continue;
         ac_err e;
         uint8_t *d = ac_pack_load(p, r, &e);
-        if (!d) { ac_scene_free(s); return e; }
+        if (!d) return e;
         size_t n = r->payload_size, start = 0;
         if (r->class_hash == group) {
             /* the group body, then each inline member `{u32 id, u32 Entity}` */
             for (size_t q = 8; !e && q + 4 <= n; q++)
                 if (ac_rd32(d + q) == entity && q - 4 > start) {
-                    e = entity_body(s, p, d + start, q - 4 - start);
+                    e = fn(ctx, d + start, q - 4 - start);
                     start = q - 4;
                 }
         }
-        if (!e) e = entity_body(s, p, d + start, n - start);
+        if (!e) e = fn(ctx, d + start, n - start);
         free(d);
-        if (e) { ac_scene_free(s); return e; }
+        if (e) return e;
     }
     return AC_OK;
+}
+
+ac_err ac_scene_load(ac_scene *s, ac_pack *p) {
+    scene_loader l = {s, p};
+    memset(s, 0, sizeof *s);
+    ac_err e = ac_for_each_entity(p, entity_body, &l);
+    if (e) ac_scene_free(s);
+    return e;
 }
 
 void ac_scene_free(ac_scene *s) {

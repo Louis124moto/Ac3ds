@@ -58,7 +58,7 @@ static void resource(pack *p, uint32_t id, const char *cls, const char *name, co
     p->count++;
 }
 
-enum { ID_MESH = 100, ID_LOD, ID_MATERIAL, ID_SET, ID_SPEC, ID_TEXTURE, ID_ENTITY = 1000 };
+enum { ID_MESH = 100, ID_LOD, ID_MATERIAL, ID_SET, ID_SPEC, ID_TEXTURE, ID_SHAPE, ID_ENTITY = 1000 };
 
 static void cube_mesh(buf *m) {
     static const int face[6][3][3] = { /* normal, u axis, v axis */
@@ -109,6 +109,18 @@ static void entity(buf *e, uint32_t id, float x, float y, float z, float sx, flo
     for (int i = 0; i < 16; i++) f32(e, m[i]);
     u32(e, 0); u32(e, ac_crc32("Visual")); u8(e, 1); u32(e, drawable);
     put(e, NULL, 8);
+    /* a solid rigid body using the unit box; the owning component is active */
+    u32(e, ac_crc32("InertComponent")); u8(e, 1); put(e, NULL, 12);
+    u32(e, ac_crc32("RigidBody")); put(e, NULL, 4);
+    u32(e, ac_crc32("CollisionFilterInfo")); u32(e, 1); put(e, NULL, 4); u32(e, ID_SHAPE); put(e, NULL, 16);
+    for (int i = 0; i < 16; i++) f32(e, i % 5 == 0 ? 1.0f : 0.0f);
+}
+
+static void box_shape(buf *b) {
+    u32(b, ID_SHAPE); u32(b, ac_crc32("BoxShape"));
+    f32(b, 1); f32(b, 1); f32(b, 1); u32(b, 0);
+    for (int i = 0; i < 16; i++) f32(b, i % 5 == 0 ? 1.0f : 0.0f);
+    u32(b, 0);
 }
 
 int main(int argc, char **argv) {
@@ -129,6 +141,7 @@ int main(int argc, char **argv) {
     u32(&b, ID_SET); u32(&b, ac_crc32("TextureSet")); u32(&b, ID_SPEC); RES(ID_SET, "TextureSet", "SyntheticSet");
     u32(&b, ID_SPEC); u32(&b, ac_crc32("TextureMapSpec")); u32(&b, ID_TEXTURE); RES(ID_SPEC, "TextureMapSpec", "Synthetic_DiffuseMapSpec");
     checker_texture(&b); RES(ID_TEXTURE, "TextureMap", "Synthetic_Diffuse");
+    box_shape(&b); RES(ID_SHAPE, "BoxShape", "SyntheticBox");
     entity(&b, ID_ENTITY, 0, 0, -1.5f, 12, 12, 0.5f, ID_MESH); RES(ID_ENTITY, "Entity", "Ground");
     for (int i = 0; i < pillars; i++) {
         char name[32];

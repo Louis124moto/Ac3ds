@@ -1,7 +1,7 @@
 /* Host inspector for a user's own .forge archives, built on the same core as the console app. */
 #define _FILE_OFFSET_BITS 64
 #include "stdio_io.h"
-#include "../core/ac_assets.h"
+#include "../core/ac_collide.h"
 #include <stdlib.h>
 
 int main(int argc, char **argv) {
@@ -42,6 +42,12 @@ int main(int argc, char **argv) {
                 scenes++;
             }
             if (!e) ac_scene_free(&s);
+            ac_world w;
+            if (!(e = ac_world_load(&w, &p, NULL))) {
+                if (w.count) printf("  collision: %u triangles from %u rigid bodies (%u shapes not read)\n",
+                                    w.count, w.bodies, w.failed_shapes);
+                ac_world_free(&w);
+            }
             ac_pack_close(&p);
         }
     }

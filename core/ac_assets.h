@@ -52,6 +52,12 @@ typedef struct {
     uint32_t entities, without_visual, unsupported;
 } ac_scene;
 
+/* Column-major placement of an entity body; 0 when the body has none. */
+int ac_entity_placement(const uint8_t *body, size_t n, float m[16]);
+/* Calls `fn` for every Entity and every inline member of an EntityGroup. */
+typedef ac_err (*ac_entity_fn)(void *ctx, const uint8_t *body, size_t n);
+ac_err ac_for_each_entity(ac_pack *p, ac_entity_fn fn, void *ctx);
+
 ac_err ac_scene_load(ac_scene *s, ac_pack *p);
 void ac_scene_free(ac_scene *s);
 uint32_t ac_object_lod(const ac_object *o, float distance); /* mesh id, 0 = draw nothing */

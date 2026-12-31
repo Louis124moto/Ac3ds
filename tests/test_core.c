@@ -1,6 +1,7 @@
 /* Tests of the portable core. With HAVE_LZO (host) the LZO1X decoder is also compared to liblzo2. */
-#include "../core/ac_assets.h"
+#include "../core/ac_collide.h"
 #include "../tools/stdio_io.h"
+#include <math.h>
 #include <stdlib.h>
 #ifdef HAVE_LZO
 #include <lzo/lzo1x.h>
@@ -51,6 +52,165 @@ static void test_lzo(void) {
 }
 #endif
 
+/* axis-aligned box as 12 triangles */
+static void add_box(ac_world *w, float x0, float y0, float z0, float x1, float y1, float z1) {
+    static const uint8_t idx[36] = {0,2,3,0,3,1, 4,5,7,4,7,6, 0,1,5,0,5,4, 2,6,7,2,7,3, 0,4,6,0,6,2, 1,3,7,1,7,5};
+    for (int i = 0; i < 36; i += 3) {
+        float v[3][3];
+        for (int k = 0; k < 3; k++) {
+            int c = idx[i + k];
+            v[k][0] = c & 1 ? x1 : x0;
+            v[k][1] = c & 2 ? y1 : y0;
+            v[k][2] = c & 4 ? z1 : z0;
+        }
+        CHECK(ac_world_add(w, (const float (*)[3])v) == AC_OK);
+    }
+}
+
+static void walk(ac_walker *p, ac_world *w, float vx, float vy, float seconds) {
+    for (int i = 0; i < (int)(seconds * 60); i++) ac_walker_step(p, w, vx, vy, 1.0f / 60);
+}
+
+static void test_walker(void) {
+    ac_world w = {0};
+    add_box(&w, -20, -20, -1, 40, 20, 0);        /* floor, top at 0 */
+    add_box(&w, 4, -2, 0, 6, 2, 0.3f);           /* a step */
+    add_box(&w, 10, -20, 0, 10.1f, 20, 3);       /* a thin wall */
+    add_box(&w, -10, -2, 0, -8, 2, 1.0f);        /* too high to step on */
+    add_box(&w, -20, 8, 1.2f, 0, 10, 1.4f);      /* a low beam, below head height */
+    float ramp[3][3] = {{15, -20, 0}, {17, -20, 6}, {15, 20, 0}}; /* 72 degrees: a wall */
+    CHECK(ac_world_add(&w, (const float (*)[3])ramp) == AC_OK);
+    CHECK(ac_world_build(&w) == AC_OK);
+
+    ac_walker p = {0, 0, 0, 0, 1};
+    walk(&p, &w, 3, 0, 1.6f);
+    CHECK(p.grounded && p.x > 4.5f && fabsf(p.z - 0.3f) < 1e-3f); /* stepped up */
+    walk(&p, &w, 3, 0, 1.0f);
+    CHECK(p.grounded && p.x > 6.5f && fabsf(p.z) < 1e-3f); /* followed the drop */
+    walk(&p, &w, AC_SPEED_SPRINT, 0, 3);
+    CHECK(fabsf(p.x - (10 - AC_PLAYER_RADIUS)) < 0.02f);
+    walk(&p, &w, AC_SPEED_SPRINT, AC_SPEED_WALK, 1);
+    CHECK(p.y > 1.5f && p.x < 10); /* slides along the wall */
+
+    p = (ac_walker){-4, 0, 0, 0, 1};
+    walk(&p, &w, -3, 0, 3);
+    CHECK(fabsf(p.x - (-8 + AC_PLAYER_RADIUS)) < 0.02f && fabsf(p.z) < 1e-3f);
+    p = (ac_walker){-4, 6, 0, 0, 1};
+    walk(&p, &w, 0, 3, 3);
+    CHECK(p.y < 8);
+
+    /* a fast frame cannot cross the wall */
+    p = (ac_walker){8, -5, 0, 0, 1};
+    ac_walker_step(&p, &w, 40, 0, 0.1f);
+    CHECK(p.x < 10);
+    /* falling from height lands on the floor */
+    p = (ac_walker){0, -5, 30, 0, 0};
+    walk(&p, &w, 0, 0, 4);
+    CHECK(p.grounded && fabsf(p.z) < 1e-3f);
+    /* off the edge of the world it keeps falling, with no crash */
+    p = (ac_walker){100, 100, 0, 0, 1};
+    walk(&p, &w, 0, 0, 1);
+    CHECK(!p.grounded && p.z < -3);
+
+    float pos[3];
+    CHECK(ac_world_spawn(&w, 500, 500, pos) && pos[0] < 41);
+    /* never inside a solid: the block at x -10..-8 has its bottom face on the floor */
+    CHECK(ac_world_spawn(&w, -9, 0, pos));
+    CHECK(!(pos[0] > -10 && pos[0] < -8 && pos[1] > -2 && pos[1] < 2 && pos[2] < 0.5f));
+    float z;
+    CHECK(!ac_world_ground(&w, 0, 0, -5, -9, &z));
+    ac_world_free(&w);
+
+    ac_world e = {0};
+    CHECK(ac_world_build(&e) == AC_OK && !ac_world_spawn(&e, 0, 0, pos) && !ac_world_ground(&e, 0, 0, 9, -9, &z));
+    ac_world_free(&e);
+}
+
+typedef struct { int tris; float lo[3], hi[3]; } bounds;
+static ac_err grow(void *ctx, const float v[3][3]) {
+    bounds *b = ctx;
+    for (int i = 0; i < 3; i++)
+        for (int k = 0; k < 3; k++) {
+            if (v[i][k] < b->lo[k]) b->lo[k] = v[i][k];
+            if (v[i][k] > b->hi[k]) b->hi[k] = v[i][k];
+        }
+    b->tris++;
+    return AC_OK;
+}
+
+typedef struct { uint8_t d[1024]; size_t n; } bytes;
+static void w32(bytes *b, uint32_t v) { for (int i = 0; i < 4; i++) b->d[b->n++] = (uint8_t)(v >> (8 * i)); }
+static void wf(bytes *b, float f) { uint32_t v; memcpy(&v, &f, 4); w32(b, v); }
+static void wm(bytes *b, float tz) { for (int i = 0; i < 16; i++) wf(b, i == 14 ? tz : i % 5 == 0 ? 1.0f : 0.0f); }
+
+static void check_shape(const bytes *s, int tris, float lo_z, float hi_z) {
+    bounds b = {0, {1e9f, 1e9f, 1e9f}, {-1e9f, -1e9f, -1e9f}};
+    CHECK(ac_shape_parse(s->d, s->n, grow, &b) == AC_OK);
+    CHECK(b.tris == tris && fabsf(b.lo[2] - lo_z) < 1e-3f && fabsf(b.hi[2] - hi_z) < 1e-3f);
+    for (size_t n = 0; n + 4 < s->n; n++) { /* truncations never read past the end */
+        uint8_t *cut = malloc(n ? n : 1);
+        memcpy(cut, s->d, n);
+        bounds c = b;
+        ac_shape_parse(cut, n, grow, &c);
+        free(cut);
+    }
+    for (int it = 0; it < 2000; it++) {
+        uint8_t *bad = malloc(s->n);
+        memcpy(bad, s->d, s->n);
+        bad[rnd() % s->n] ^= (uint8_t)(1u << (rnd() % 8));
+        bounds c = b;
+        ac_shape_parse(bad, s->n, grow, &c);
+        free(bad);
+    }
+}
+
+static void test_shapes(void) {
+    bytes cap = {{0}, 0};
+    w32(&cap, 1), w32(&cap, ac_crc32("CapsuleShape"));
+    const float c[9] = {0, 0, 0, 1, 0, 0, 2, 1, 0.5f};
+    for (int i = 0; i < 9; i++) wf(&cap, c[i]);
+    w32(&cap, 0);
+    check_shape(&cap, 80, -0.5f, 2.5f);
+
+    bytes list = {{0}, 0};
+    w32(&list, 2), w32(&list, ac_crc32("ListShape")), w32(&list, 2);
+    for (int i = 0; i < 2; i++) {
+        list.d[list.n++] = 0;
+        memcpy(list.d + list.n, cap.d, cap.n);
+        list.n += cap.n;
+    }
+    w32(&list, 0);
+    check_shape(&list, 160, -0.5f, 2.5f);
+
+    bytes hull = {{0}, 0}; /* unit cube hull, lifted by 5 */
+    w32(&hull, 3), w32(&hull, ac_crc32("BarrelShape"));
+    wm(&hull, 5);
+    w32(&hull, 6);
+    for (int i = 0; i < 6; i++) {
+        for (int k = 0; k < 3; k++) wf(&hull, k == i / 2 ? (i & 1 ? -1.0f : 1.0f) : 0.0f);
+        wf(&hull, -0.5f);
+    }
+    w32(&hull, 8);
+    for (int i = 0; i < 8; i++) {
+        for (int k = 0; k < 3; k++) wf(&hull, i >> k & 1 ? 0.5f : -0.5f);
+        wf(&hull, 0);
+    }
+    w32(&hull, 0);
+    check_shape(&hull, 12, 4.5f, 5.5f);
+
+    bytes mesh = {{0}, 0}; /* one triangle */
+    w32(&mesh, 4), w32(&mesh, ac_crc32("MeshShape")), w32(&mesh, 3);
+    const float v[12] = {0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 3, 0};
+    for (int i = 0; i < 12; i++) wf(&mesh, v[i]);
+    w32(&mesh, 0); /* no MOPP */
+    for (int i = 0; i < 4; i++) w32(&mesh, 0);
+    w32(&mesh, 3);
+    const uint8_t idx[6] = {0, 0, 1, 0, 2, 0};
+    memcpy(mesh.d + mesh.n, idx, 6);
+    mesh.n += 6;
+    check_shape(&mesh, 1, 1, 3);
+}
+
 static void test_fixture(const char *path) {
     ac_io io;
     ac_forge f;
@@ -64,7 +224,7 @@ static void test_fixture(const char *path) {
     CHECK(idx == 0 && ac_forge_find(&f, "nope") < 0);
     CHECK(ac_forge_verify_entry(&f, 0) == AC_OK);
     CHECK(ac_pack_open(&p, &f, 0) == AC_OK);
-    CHECK(p.count == 19);
+    CHECK(p.count == 20);
 
     const ac_resource *r = ac_pack_by_id(&p, 100);
     CHECK(r && r->class_hash == ac_crc32("Mesh") && !strcmp(r->name, "SyntheticCube"));
@@ -109,6 +269,20 @@ static void test_fixture(const char *path) {
         CHECK(ac_object_lod(&s.objects[2], 9000) == 100); /* last level beyond its range */
     }
     ac_scene_free(&s);
+    ac_world w;
+    CHECK(ac_world_load(&w, &p, NULL) == AC_OK);
+    CHECK(w.bodies == 13 && !w.failed_shapes && w.count == 13 * 12);
+    float z = 0;
+    CHECK(ac_world_ground(&w, 0, 0, 50, -50, &z) && fabsf(z + 1.0f) < 1e-4f); /* top of the ground slab */
+    float sp[3];
+    CHECK(ac_world_spawn(&w, -8, 0, sp)); /* a pillar stands there: its top or clear ground */
+    CHECK(!(fabsf(sp[0] + 8) < 0.7f && fabsf(sp[1]) < 0.7f && sp[2] < 0.5f));
+    ac_walker walker = {0, 0, 2.0f, 0, 0};
+    for (int i = 0; i < 120; i++) ac_walker_step(&walker, &w, 0, 0, 1.0f / 60);
+    CHECK(walker.grounded && fabsf(walker.z + 1.0f) < 1e-3f);
+    for (int i = 0; i < 600; i++) ac_walker_step(&walker, &w, AC_SPEED_RUN, 0, 1.0f / 60);
+    CHECK(walker.x > 6 && walker.x < 8 - 0.7f - AC_PLAYER_RADIUS + 0.02f); /* stopped by the first pillar */
+    ac_world_free(&w);
     /* reading entities must not decompress the same chunks over and over */
     CHECK(p.data.decodes <= 2 * p.data.nchunks);
     printf("chunks: %u, decompressions: %u\n", (unsigned)p.data.nchunks, (unsigned)p.data.decodes);
@@ -141,6 +315,8 @@ int main(int argc, char **argv) {
 #ifdef HAVE_LZO
     test_lzo();
 #endif
+    test_walker();
+    test_shapes();
     test_fixture(argc > 1 ? argv[1] : "build/fixture.forge");
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;

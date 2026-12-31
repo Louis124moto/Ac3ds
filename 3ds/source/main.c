@@ -1,5 +1,5 @@
 /* Ac3ds: on-console browser and viewer for the user's own Assassin's Creed `.forge` archives. */
-#include "ac_assets.h"
+#include "ac_collide.h"
 #include "fsio.h"
 #include "render.h"
 #include <citro3d.h>
@@ -94,6 +94,10 @@ static void view_scene(const ac_forge *forge, int entry) {
     u64 load_ms = osGetTime() - t0;
     camera cam;
     render_start_camera(&cam);
+    ac_world world;
+    ac_walker walker = {0};
+    bool walking = false;
+    bool have_world = !ac_world_load(&world, &pack, have_shared ? &shared : NULL);
     consoleClear();
     int frame = 0;
     u64 last = osGetTime();
@@ -101,8 +105,22 @@ static void view_scene(const ac_forge *forge, int entry) {
         hidScanInput();
         irrstScanInput();
         u32 down = hidKeysDown(), held = hidKeysHeld();
-        if (down & (KEY_B | KEY_START)) break;
-        if (down & KEY_SELECT) render_start_camera(&cam);
+        if (down & KEY_B) break;
+        if (down & KEY_SELECT) {
+            render_start_camera(&cam);
+            walking = false;
+        }
+        if (down & KEY_START) {
+            float pos[3];
+            if (walking) walking = false;
+            else if (have_world && ac_world_spawn(&world, cam.x, cam.y, pos)) {
+                walker = (ac_walker){pos[0], pos[1], pos[2], 0, 1};
+                walking = true;
+                cam.pitch = 0;
+            }
+            frame = 0;
+            consoleClear();
+        }
         u64 now = osGetTime();
         float dt = (float)(now - last) / 1000.0f;
         last = now;
@@ -117,14 +135,35 @@ static void view_scene(const ac_forge *forge, int entry) {
         cam.pitch += ly * 1.5f * dt;
         if (cam.pitch > 1.5f) cam.pitch = 1.5f;
         if (cam.pitch < -1.5f) cam.pitch = -1.5f;
-        float speed = ((held & KEY_R) ? 40.0f : (held & KEY_L) ? 3.0f : 12.0f) * dt;
         float fw = abs(pad.dy) > 20 ? pad.dy / 156.0f : 0, st = abs(pad.dx) > 20 ? pad.dx / 156.0f : 0;
-        float cy = cosf(cam.yaw), sy = sinf(cam.yaw), cp = cosf(cam.pitch);
-        cam.x += (fw * cp * cy + st * sy) * speed;
-        cam.y += (fw * cp * sy - st * cy) * speed;
-        cam.z += fw * sinf(cam.pitch) * speed;
-        if (held & (KEY_ZR | KEY_DUP)) cam.z += speed;
-        if (held & (KEY_ZL | KEY_DDOWN)) cam.z -= speed;
+        float cy = cosf(cam.yaw), sy = sinf(cam.yaw);
+        if (walking) {
+            /* circle pad: walk or jog; R: run; R + ZR: sprint */
+            float push = sqrtf(fw * fw + st * st);
+            float speed = (held & KEY_R) ? ((held & KEY_ZR) ? AC_SPEED_SPRINT : AC_SPEED_RUN)
+                                         : push < 0.6f ? AC_SPEED_WALK : AC_SPEED_JOG;
+            float vx = 0, vy = 0;
+            if (push > 0) {
+                vx = (fw * cy + st * sy) / push * speed;
+                vy = (fw * sy - st * cy) / push * speed;
+            }
+            ac_walker_step(&walker, &world, vx, vy, dt);
+            if (walker.z < world.min[2] - 50) { /* fell out of the cell */
+                float pos[3];
+                if (ac_world_spawn(&world, walker.x, walker.y, pos)) walker = (ac_walker){pos[0], pos[1], pos[2], 0, 1};
+            }
+            cam.x = walker.x;
+            cam.y = walker.y;
+            cam.z = walker.z + AC_PLAYER_EYE;
+        } else {
+            float speed = ((held & KEY_R) ? 40.0f : (held & KEY_L) ? 3.0f : 12.0f) * dt;
+            float cp = cosf(cam.pitch);
+            cam.x += (fw * cp * cy + st * sy) * speed;
+            cam.y += (fw * cp * sy - st * cy) * speed;
+            cam.z += fw * sinf(cam.pitch) * speed;
+            if (held & (KEY_ZR | KEY_DUP)) cam.z += speed;
+            if (held & (KEY_ZL | KEY_DDOWN)) cam.z -= speed;
+        }
 
         render_frame(&cam);
         if (!(frame++ % 20)) {
@@ -138,12 +177,23 @@ static void view_scene(const ac_forge *forge, int entry) {
             printf("CPU %5.1f ms  GPU %5.1f ms    \n", C3D_GetProcessingTime(), C3D_GetDrawingTime());
             printf("linear free %5lu KiB    \n", (unsigned long)(linearSpaceFree() >> 10));
             printf("load time %llu ms    \n\n", load_ms);
+            if (have_world)
+                printf("collision %lu triangles, %lu missed  \n\n", (unsigned long)world.count, (unsigned long)world.failed_shapes);
+            else
+                printf("collision unavailable          \n\n");
             printf("Circle pad: move   C-stick/Y,A,X: look\n");
-            printf("ZL/ZR: down/up     L/R: slow/fast\n");
-            printf("SELECT: reset      B: back\n");
+            if (walking) {
+                printf("R: run   R+ZR: sprint              \n");
+                printf("x %.1f y %.1f z %.1f %s   \n", walker.x, walker.y, walker.z, walker.grounded ? "ground" : "air");
+                printf("START: free camera  B: back        \n");
+            } else {
+                printf("ZL/ZR: down/up     L/R: slow/fast  \n");
+                printf("START: walk  SELECT: reset  B: back\n");
+            }
         }
     }
     render_clear();
+    if (have_world) ac_world_free(&world);
 out:
     render_unload();
     ac_scene_free(&scene);

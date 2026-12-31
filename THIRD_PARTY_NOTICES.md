@@ -1,6 +1,6 @@
 # Third-party notices
 
-`core/` contains C ports of the `.forge`, LZO1X, static mesh, texture, material and entity decoders from
+`core/` contains C ports of the `.forge`, LZO1X, static mesh, texture, material, entity and collision-shape decoders, the collision layer filter and the character dimensions from
 [Banned445/AC1-Movement-Rewritten](https://github.com/Banned445/AC1-Movement-Rewritten) (commit e3c838833f9df9228fff49c69a6f3c6285f44ba9):
 
 ```

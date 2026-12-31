@@ -4,18 +4,30 @@
 
 A native New 3DS application (ARMv6K, libctru + citro3d) that reads the user's own AC1 `.forge`
 archives from `sdmc:/3ds/ac3ds/`, checks them, and draws the static meshes of a map cell with their
-diffuse textures and a free camera. **It is not the game**: no player, movement, animation, collision,
-AI, audio, video or missions.
+diffuse textures, with a free camera or a first-person walking mode that collides with the cell's
+collision shapes. **It is not the game**: no character model, animation, parkour, AI, audio, video or
+missions.
+
+In the viewer, START switches between free camera and walking: circle pad to walk or jog, R to run,
+R+ZR to sprint.
 
 | Part | Code | Tested |
 |---|---|---|
 | `.forge` v25 index, chunked LZO1X containers, checksums | `core/ac_forge.c`, `core/ac_util.c` | synthetic archive; LZO1X against liblzo2 |
 | Static mesh, TextureMap (BC1/BC3 → RGB565/RGBA4), material chain, entity placement, LOD | `core/ac_assets.c` | synthetic archive only |
+| Collision shapes (mesh, box, hull, capsule, list), grid, walking character | `core/ac_collide.c` | unit worlds and synthetic archive; emulator walk |
 | Browser, verification, viewer | `3ds/source/` | Azahar emulator (software renderer) |
 
 **Never tested: real game data, real hardware, CIA installation.** The format layouts come from the
 MIT reference `Banned445/AC1-Movement-Rewritten`; the synthetic fixture is written by this project
 from the same understanding, so it cannot reveal a misreading of the real format.
+
+## Walking: what is faithful and what is not
+
+Taken from the reference: capsule size (0.4 m x 1.8 m), 0.37 m step, 0.58 m ground snap, 53 degree
+slope limit, walk/jog/run/sprint speeds, gravity 9.8 m/s², the collision layers the player touches and
+inactive components having no collision. **Not** the game's: the solver (a few spheres pushed out of
+triangles instead of Havok's character proxy), instant acceleration, and no jumping or climbing.
 
 ## Decision: native reimplementation, not static recompilation
 
@@ -60,6 +72,7 @@ by `--gc-sections`; the disassembly contains no ARMv7-only instruction.
 ![synthetic scene](img/synthetic-scene-emulator.png)
 
 Menus, SD card listing and reading, rejection of a truncated archive, verification, scene loading,
-camera controls and a 1,501-object scene pass. Emulator timings say nothing about real hardware.
+camera controls, walking (start on open ground, 3.54 m/s jog, falling off a ledge) and a 1,501-object
+scene with 18,012 collision triangles pass. Emulator timings say nothing about real hardware.
 A one-pixel line of scene colour can appear at the top edge of the top screen in the software
 renderer; it is unexplained and needs checking on hardware.

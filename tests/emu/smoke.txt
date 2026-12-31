@@ -13,6 +13,14 @@ tap SELECT
 pad 0 -32000 0 0 60
 wait 30
 shot 5_moved
+tap SELECT
+tap START
+wait 60
+shot 5a_walk_start
+pad 0 -32000 0 0 240
+wait 30
+shot 5b_walked
+tap START
 tap B
 tap Y
 wait 60
