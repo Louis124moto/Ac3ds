@@ -1,0 +1,21 @@
+#ifndef RENDER_H
+#define RENDER_H
+#include "ac_assets.h"
+#include <3ds.h>
+
+typedef struct { float x, y, z, yaw, pitch; } camera;
+
+typedef struct {
+    uint32_t objects_total, objects_drawn, triangles, meshes, textures;
+    uint32_t mesh_failures, texture_failures;
+} render_stats;
+
+int render_init(void);
+void render_exit(void);
+/* Uploads every mesh and diffuse texture the scene needs. `progress` may be NULL. */
+ac_err render_load(ac_pack *pack, ac_pack *shared, const ac_scene *scene, void (*progress)(uint32_t done, uint32_t total));
+void render_unload(void);
+void render_start_camera(camera *cam);
+void render_frame(const camera *cam);
+const render_stats *render_get_stats(void);
+#endif

@@ -1,0 +1,264 @@
+/* Ac3ds: on-console browser and viewer for the user's own Assassin's Creed `.forge` archives. */
+#include "ac_assets.h"
+#include "fsio.h"
+#include "render.h"
+#include <citro3d.h>
+#include <dirent.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define DATA_DIR "sdmc:/3ds/ac3ds"
+#define DEMO_PATH "romfs:/demo.forge"
+#define ROWS 24
+#define MAX_FILES 64
+
+u32 __stacksize__ = 128 * 1024;
+
+static char files[MAX_FILES][288];
+static int nfiles;
+
+static void scan_files(void) {
+    nfiles = 0;
+    DIR *d = opendir(DATA_DIR);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) && nfiles < MAX_FILES - 1) {
+            size_t n = strlen(e->d_name);
+            if (n > 6 && !strcasecmp(e->d_name + n - 6, ".forge"))
+                snprintf(files[nfiles++], sizeof files[0], "%s/%s", DATA_DIR, e->d_name);
+        }
+        closedir(d);
+    }
+    snprintf(files[nfiles++], sizeof files[0], "%s", DEMO_PATH);
+}
+
+/* Returns the keys pressed this frame, or KEY_START when the system asks the app to close. */
+static u32 wait_frame(void) {
+    if (!aptMainLoop()) return KEY_START;
+    gspWaitForVBlank();
+    hidScanInput();
+    return hidKeysDown();
+}
+
+static void message(const char *title, const char *text) {
+    consoleClear();
+    printf("%s\n\n%s\n\nB: back\n", title, text);
+    while (!(wait_frame() & (KEY_B | KEY_START))) {}
+}
+
+static void list_nav(u32 keys, int *sel, int count) {
+    if (keys & KEY_DOWN) ++*sel;
+    if (keys & KEY_UP) --*sel;
+    if (keys & (KEY_R | KEY_DRIGHT)) *sel += ROWS;
+    if (keys & (KEY_L | KEY_DLEFT)) *sel -= ROWS;
+    if (*sel >= count) *sel = count - 1;
+    if (*sel < 0) *sel = 0;
+}
+
+static void load_progress(uint32_t done, uint32_t total) {
+    printf("\x1b[5;1Hupload %3lu%%", (unsigned long)(total ? 100ull * done / total : 100));
+    gfxFlushBuffers();
+}
+
+static void view_scene(const ac_forge *forge, int entry) {
+    ac_pack pack, shared;
+    ac_scene scene;
+    bool have_shared = false;
+    consoleClear();
+    printf("Loading %.40s\n\nreading resources...\n", ac_forge_name(forge, entry));
+    gfxFlushBuffers();
+    u64 t0 = osGetTime();
+    ac_err e = ac_pack_open(&pack, forge, entry);
+    if (e == AC_E_UNSUPPORTED) { message("Not a resource pack", "This entry holds no serialized objects."); return; }
+    if (e) { message("Load failed", ac_strerror(e)); return; }
+    if ((e = ac_scene_load(&scene, &pack))) {
+        ac_pack_close(&pack);
+        message("Load failed", ac_strerror(e));
+        return;
+    }
+    if (!scene.count) {
+        message("Nothing to draw", "No entity with a static mesh in this entry.\nTry a *DataBlock entry.");
+        goto out;
+    }
+    /* shared shader textures live in "Game Fix" in the game's main archive */
+    int fix = ac_forge_find(forge, "Game Fix");
+    if (fix >= 0 && fix != entry) have_shared = !ac_pack_open(&shared, forge, fix);
+    printf("%lu objects, uploading...\n", (unsigned long)scene.count);
+    if ((e = render_load(&pack, have_shared ? &shared : NULL, &scene, load_progress))) {
+        message("Upload failed", ac_strerror(e));
+        goto out;
+    }
+    u64 load_ms = osGetTime() - t0;
+    camera cam;
+    render_start_camera(&cam);
+    consoleClear();
+    int frame = 0;
+    u64 last = osGetTime();
+    while (aptMainLoop()) {
+        hidScanInput();
+        irrstScanInput();
+        u32 down = hidKeysDown(), held = hidKeysHeld();
+        if (down & (KEY_B | KEY_START)) break;
+        if (down & KEY_SELECT) render_start_camera(&cam);
+        u64 now = osGetTime();
+        float dt = (float)(now - last) / 1000.0f;
+        last = now;
+        if (dt > 0.1f) dt = 0.1f;
+        circlePosition pad, cstick;
+        hidCircleRead(&pad);
+        irrstCstickRead(&cstick);
+        float lx = abs(cstick.dx) > 15 ? cstick.dx / 140.0f : 0, ly = abs(cstick.dy) > 15 ? cstick.dy / 140.0f : 0;
+        lx += ((held & KEY_A) ? 1 : 0) - ((held & KEY_Y) ? 1 : 0);
+        ly += ((held & KEY_X) ? 1 : 0);
+        cam.yaw -= lx * 2.0f * dt;
+        cam.pitch += ly * 1.5f * dt;
+        if (cam.pitch > 1.5f) cam.pitch = 1.5f;
+        if (cam.pitch < -1.5f) cam.pitch = -1.5f;
+        float speed = ((held & KEY_R) ? 40.0f : (held & KEY_L) ? 3.0f : 12.0f) * dt;
+        float fw = abs(pad.dy) > 20 ? pad.dy / 156.0f : 0, st = abs(pad.dx) > 20 ? pad.dx / 156.0f : 0;
+        float cy = cosf(cam.yaw), sy = sinf(cam.yaw), cp = cosf(cam.pitch);
+        cam.x += (fw * cp * cy + st * sy) * speed;
+        cam.y += (fw * cp * sy - st * cy) * speed;
+        cam.z += fw * sinf(cam.pitch) * speed;
+        if (held & (KEY_ZR | KEY_DUP)) cam.z += speed;
+        if (held & (KEY_ZL | KEY_DDOWN)) cam.z -= speed;
+
+        render_frame(&cam);
+        if (!(frame++ % 20)) {
+            const render_stats *s = render_get_stats();
+            printf("\x1b[1;1H%-39.39s\n\n", ac_forge_name(forge, entry));
+            printf("objects   %5lu / %-5lu   \n", (unsigned long)s->objects_drawn, (unsigned long)s->objects_total);
+            printf("triangles %7lu       \n", (unsigned long)s->triangles);
+            printf("meshes    %5lu (%lu failed)   \n", (unsigned long)s->meshes, (unsigned long)s->mesh_failures);
+            printf("textures  %5lu (%lu failed)   \n", (unsigned long)s->textures, (unsigned long)s->texture_failures);
+            printf("unsupported visuals %lu   \n\n", (unsigned long)scene.unsupported);
+            printf("CPU %5.1f ms  GPU %5.1f ms    \n", C3D_GetProcessingTime(), C3D_GetDrawingTime());
+            printf("linear free %5lu KiB    \n", (unsigned long)(linearSpaceFree() >> 10));
+            printf("load time %llu ms    \n\n", load_ms);
+            printf("Circle pad: move   C-stick/Y,A,X: look\n");
+            printf("ZL/ZR: down/up     L/R: slow/fast\n");
+            printf("SELECT: reset      B: back\n");
+        }
+    }
+    gspWaitForVBlank();
+out:
+    render_unload();
+    ac_scene_free(&scene);
+    ac_pack_close(&pack);
+    if (have_shared) ac_pack_close(&shared);
+}
+
+/* Data validation on the console: every chunk of every stored file is checksummed and decoded. */
+static void verify(const ac_forge *forge) {
+    uint32_t bad = 0, i = 0;
+    int first_bad = -1;
+    consoleClear();
+    printf("Verifying %lu entries\nB: cancel\n", (unsigned long)forge->count);
+    for (; i < forge->count && aptMainLoop(); i++) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_B) break;
+        if (ac_forge_verify_entry(forge, i)) {
+            bad++;
+            if (first_bad < 0) first_bad = (int)i;
+        }
+        if (!(i & 15) || i + 1 == forge->count)
+            printf("\x1b[4;1H%lu / %lu   damaged: %lu   ", (unsigned long)(i + 1), (unsigned long)forge->count, (unsigned long)bad);
+    }
+    char text[256];
+    snprintf(text, sizeof text, "%s\n%lu checked, %lu damaged%s%.60s", i == forge->count ? "Finished." : "Cancelled.",
+             (unsigned long)i, (unsigned long)bad, first_bad >= 0 ? "\nfirst: " : "",
+             first_bad >= 0 ? ac_forge_name(forge, first_bad) : "");
+    message("Verification", text);
+}
+
+static void browse(const char *path) {
+    ac_io io;
+    ac_forge forge;
+    consoleClear();
+    printf("Reading index...\n%s\n", path);
+    gfxFlushBuffers();
+    if (fsio_open(&io, path)) { message("Cannot open file", path); return; }
+    ac_err e = ac_forge_open(&forge, io);
+    if (e) {
+        fsio_close(&io);
+        message("Cannot read archive", ac_strerror(e));
+        return;
+    }
+    int *shown = malloc((forge.count ? forge.count : 1) * sizeof *shown);
+    int sel = 0, n = 0;
+    bool blocks_only = false, rebuild = true, dirty = true;
+    while (shown) {
+        if (rebuild) {
+            n = 0;
+            for (uint32_t i = 0; i < forge.count; i++)
+                if (!blocks_only || strstr(ac_forge_name(&forge, i), "DataBlock")) shown[n++] = (int)i;
+            sel = 0;
+            rebuild = false;
+            dirty = true;
+        }
+        if (dirty) {
+            consoleClear();
+            printf("%d/%d entries%s\nA: view  X: DataBlocks  Y: verify  B: back\n\n", n ? sel + 1 : 0, n,
+                   blocks_only ? " (DataBlocks)" : "");
+            for (int i = sel - sel % ROWS; i < n && i < sel - sel % ROWS + ROWS; i++)
+                printf("%c %.37s\n", i == sel ? '>' : ' ', ac_forge_name(&forge, shown[i]));
+            dirty = false;
+        }
+        u32 k = wait_frame();
+        if (k & (KEY_B | KEY_START)) break;
+        if (k) dirty = true;
+        list_nav(k, &sel, n);
+        if (k & KEY_X) blocks_only = !blocks_only, rebuild = true;
+        if (k & KEY_Y) verify(&forge);
+        if ((k & KEY_A) && n) view_scene(&forge, shown[sel]);
+    }
+    free(shown);
+    ac_forge_close(&forge);
+    fsio_close(&io);
+}
+
+int main(void) {
+    bool is_new = false;
+    gfxInitDefault();
+    consoleInit(GFX_BOTTOM, NULL);
+    APT_CheckNew3DS(&is_new);
+    osSetSpeedupEnable(true); /* 804 MHz and L2 cache on New 3DS */
+    irrstInit();
+    Result romfs = romfsInit();
+    if (render_init()) {
+        message("Fatal", "citro3d initialisation failed.");
+    } else {
+        scan_files();
+        int sel = 0;
+        bool dirty = true;
+        while (aptMainLoop()) {
+            if (dirty) {
+                consoleClear();
+                printf("Ac3ds - archive viewer (not the game)\n%s\n\n", is_new ? "New 3DS" : "Old 3DS: untested, low memory");
+                if (nfiles == 1) printf("No .forge found. Copy your own game\nfiles to " DATA_DIR "/\n\n");
+                for (int i = 0; i < nfiles; i++) {
+                    const char *slash = strrchr(files[i], '/');
+                    printf("%c %s\n", i == sel ? '>' : ' ',
+                           !strcmp(files[i], DEMO_PATH) ? "[synthetic test scene]" : slash + 1);
+                }
+                printf("\nA: open  SELECT: rescan  START: quit\n");
+                if (R_FAILED(romfs)) printf("RomFS unavailable\n");
+                dirty = false;
+            }
+            u32 k = wait_frame();
+            if (k & KEY_START) break;
+            if (k) dirty = true;
+            list_nav(k, &sel, nfiles);
+            if (k & KEY_SELECT) scan_files(), sel = 0;
+            if (k & KEY_A) browse(files[sel]);
+        }
+        render_exit();
+    }
+    if (R_SUCCEEDED(romfs)) romfsExit();
+    irrstExit();
+    gfxExit();
+    return 0;
+}

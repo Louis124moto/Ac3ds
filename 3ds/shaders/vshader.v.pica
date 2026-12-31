@@ -1,0 +1,58 @@
+; Static mesh vertex shader. Input layout is the game's own 24-byte vertex.
+.fvec projview[4], model[4]
+
+.constf k(0.00000381481368, 0.0078431372549, -1.0, 0.00048828125)
+.constf light(0.35, 0.25, 0.90, 0.0)
+.constf shade(0.45, 0.60, 0.0, 1.0)
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+
+.alias inpos v0
+.alias innorm v1
+.alias intc v2
+
+.proc main
+	; position = xyz * |w| * 3.81481368e-6
+	mov r1, inpos.wwww
+	max r1, -inpos.wwww, r1
+	mul r1, k.xxxx, r1
+	mul r0, r1, inpos
+	mov r0.w, shade.wwww
+
+	dp4 r2.x, model[0], r0
+	dp4 r2.y, model[1], r0
+	dp4 r2.z, model[2], r0
+	mov r2.w, shade.wwww
+
+	dp4 outpos.x, projview[0], r2
+	dp4 outpos.y, projview[1], r2
+	dp4 outpos.z, projview[2], r2
+	dp4 outpos.w, projview[3], r2
+
+	; per-vertex directional light
+	mul r3, k.yyyy, innorm
+	add r3, k.zzzz, r3
+	dp3 r4.x, model[0], r3
+	dp3 r4.y, model[1], r3
+	dp3 r4.z, model[2], r3
+	mov r4.w, shade.zzzz
+	dp3 r5, r4, r4
+	rsq r5, r5.x
+	mul r4, r5, r4
+	dp3 r5, light, r4
+	max r5, shade.zzzz, r5
+	mul r5, shade.yyyy, r5
+	add r5, shade.xxxx, r5
+	mov outclr.xyz, r5
+	mov outclr.w, shade.wwww
+
+	; PICA samples v = 0 at the last texture row, game UVs put v = 0 on the first
+	mul r6, k.wwww, intc.xyyy
+	mov r6.z, shade.wwww
+	mov outtc0.x, r6.x
+	add outtc0.y, r6.z, -r6.y
+	mov outtc0.zw, shade.zzzz
+	end
+.end

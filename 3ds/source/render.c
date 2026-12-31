@@ -1,0 +1,314 @@
+/* citro3d renderer for static scenes. */
+#include "render.h"
+#include <citro3d.h>
+#include <math.h>
+#include <stdlib.h>
+#include "vshader_shbin.h"
+
+#define VIEW_DISTANCE 250.0f
+#define MAX_DRAWS 1200u
+#define LINEAR_RESERVE (3u << 20)
+#define MAX_TEXTURE 256u
+
+#define TRANSFER_FLAGS                                                                             \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |               \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+typedef struct {
+    uint32_t id;
+    C3D_Tex tex;
+    bool ok, alpha;
+} gpu_texture;
+
+typedef struct {
+    uint32_t id;
+    void *vertices, *indices;
+    uint32_t nsections;
+    ac_section sections[AC_MAX_SECTIONS];
+    int texture[AC_MAX_SECTIONS]; /* index into textures, -1 = none */
+    float radius;                 /* around the mesh origin */
+} gpu_mesh;
+
+static C3D_RenderTarget *target;
+static DVLB_s *dvlb;
+static shaderProgram_s program;
+static int u_projview, u_model;
+static C3D_Tex white;
+static const ac_scene *cur;
+static gpu_mesh *meshes;
+static uint32_t nmeshes, cap_meshes;
+static gpu_texture **textures;
+static uint32_t ntextures, cap_textures;
+static render_stats stats;
+
+int render_init(void) {
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 2)) return -1;
+    target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!target) return -1;
+    C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, TRANSFER_FLAGS);
+    dvlb = DVLB_ParseFile((u32 *)vshader_shbin, vshader_shbin_size);
+    if (!dvlb) return -1;
+    shaderProgramInit(&program);
+    shaderProgramSetVsh(&program, &dvlb->DVLE[0]);
+    u_projview = shaderInstanceGetUniformLocation(program.vertexShader, "projview");
+    u_model = shaderInstanceGetUniformLocation(program.vertexShader, "model");
+    if (!C3D_TexInit(&white, 8, 8, GPU_RGB565)) return -1;
+    memset(white.data, 0xFF, white.size);
+    C3D_TexFlush(&white);
+    return 0;
+}
+
+void render_unload(void) {
+    for (uint32_t i = 0; i < nmeshes; i++) {
+        linearFree(meshes[i].vertices);
+        linearFree(meshes[i].indices);
+    }
+    for (uint32_t i = 0; i < ntextures; i++) {
+        if (textures[i]->ok) C3D_TexDelete(&textures[i]->tex);
+        free(textures[i]);
+    }
+    free(meshes);
+    free(textures);
+    meshes = NULL;
+    textures = NULL;
+    nmeshes = cap_meshes = ntextures = cap_textures = 0;
+    cur = NULL;
+    memset(&stats, 0, sizeof stats);
+}
+
+void render_exit(void) {
+    render_unload();
+    C3D_TexDelete(&white);
+    shaderProgramFree(&program);
+    DVLB_Free(dvlb);
+    C3D_Fini();
+}
+
+const render_stats *render_get_stats(void) { return &stats; }
+
+static void upload_texture(ac_pack *p, ac_pack *shared, gpu_texture *g) {
+    ac_pack *owner = p;
+    const ac_resource *r = ac_pack_by_id(p, g->id);
+    if (!r && shared) { r = ac_pack_by_id(shared, g->id); owner = shared; }
+    if (!r || r->class_hash != ac_crc32("TextureMap")) return;
+    uint8_t *d = ac_pack_load(owner, r, NULL);
+    ac_texture t;
+    ac_tiled_info info;
+    if (d && !ac_texture_parse(d, r->payload_size, &t) && !ac_texture_to_pica(&t, MAX_TEXTURE, NULL, &info) &&
+        linearSpaceFree() > LINEAR_RESERVE + 2u * info.width * info.height &&
+        C3D_TexInit(&g->tex, info.width, info.height, info.rgba4 ? GPU_RGBA4 : GPU_RGB565)) {
+        ac_texture_to_pica(&t, MAX_TEXTURE, g->tex.data, &info);
+        C3D_TexFlush(&g->tex);
+        C3D_TexSetFilter(&g->tex, GPU_LINEAR, GPU_LINEAR);
+        C3D_TexSetWrap(&g->tex, GPU_REPEAT, GPU_REPEAT);
+        g->ok = true;
+        g->alpha = info.rgba4;
+    }
+    free(d);
+}
+
+static int texture_for(ac_pack *p, ac_pack *shared, uint32_t material) {
+    uint32_t id = ac_material_diffuse(p, shared, material);
+    if (!id) return -1;
+    for (uint32_t i = 0; i < ntextures; i++)
+        if (textures[i]->id == id) return textures[i]->ok ? (int)i : -1;
+    if (ntextures == cap_textures) {
+        uint32_t cap = cap_textures ? cap_textures * 2 : 64;
+        gpu_texture **n = realloc(textures, cap * sizeof *n);
+        if (!n) return -1;
+        textures = n;
+        cap_textures = cap;
+    }
+    gpu_texture *g = calloc(1, sizeof *g);
+    if (!g) return -1;
+    g->id = id;
+    upload_texture(p, shared, g);
+    textures[ntextures] = g;
+    if (g->ok) stats.textures++; else stats.texture_failures++;
+    ntextures++;
+    return g->ok ? (int)ntextures - 1 : -1;
+}
+
+static gpu_mesh *find_mesh(uint32_t id) {
+    for (uint32_t i = 0; i < nmeshes; i++)
+        if (meshes[i].id == id) return &meshes[i];
+    return NULL;
+}
+
+static float mesh_radius(const ac_mesh *m) {
+    float r2 = 0;
+    for (uint32_t i = 0; i < m->nverts; i++) {
+        const int16_t *v = (const int16_t *)(const void *)(m->vertices + i * AC_VERTEX_STRIDE);
+        int16_t q[4];
+        memcpy(q, v, sizeof q);
+        float s = fabsf((float)q[3]) * 3.81481368e-6f;
+        float d = s * s * ((float)q[0] * q[0] + (float)q[1] * q[1] + (float)q[2] * q[2]);
+        if (d > r2) r2 = d;
+    }
+    return sqrtf(r2);
+}
+
+/* Returns false when the mesh cannot be drawn (unsupported or out of memory). */
+static bool load_mesh(ac_pack *p, ac_pack *shared, uint32_t id) {
+    const ac_resource *r = ac_pack_by_id(p, id);
+    if (!r || r->class_hash != ac_crc32("Mesh")) return false;
+    uint8_t *d = ac_pack_load(p, r, NULL);
+    ac_mesh m;
+    bool ok = false;
+    if (d && !ac_mesh_parse(d, r->payload_size, &m) && m.nverts && m.nindices) {
+        size_t vb = (size_t)m.nverts * AC_VERTEX_STRIDE, ib = (size_t)m.nindices * 2;
+        if (nmeshes == cap_meshes) {
+            uint32_t cap = cap_meshes ? cap_meshes * 2 : 64;
+            gpu_mesh *n = realloc(meshes, cap * sizeof *n);
+            if (n) meshes = n, cap_meshes = cap;
+        }
+        if (nmeshes < cap_meshes && linearSpaceFree() > LINEAR_RESERVE + vb + ib) {
+            gpu_mesh *g = &meshes[nmeshes];
+            g->id = id;
+            g->vertices = linearAlloc(vb);
+            g->indices = linearAlloc(ib);
+            if (g->vertices && g->indices) {
+                memcpy(g->vertices, m.vertices, vb);
+                memcpy(g->indices, m.indices, ib);
+                GSPGPU_FlushDataCache(g->vertices, vb);
+                GSPGPU_FlushDataCache(g->indices, ib);
+                g->nsections = m.nsections;
+                memcpy(g->sections, m.sections, m.nsections * sizeof *m.sections);
+                g->radius = mesh_radius(&m);
+                for (uint32_t k = 0; k < m.nsections; k++) g->texture[k] = texture_for(p, shared, m.sections[k].material);
+                nmeshes++;
+                stats.meshes++;
+                ok = true;
+            } else {
+                linearFree(g->vertices);
+                linearFree(g->indices);
+            }
+        }
+    }
+    free(d);
+    return ok;
+}
+
+ac_err render_load(ac_pack *pack, ac_pack *shared, const ac_scene *scene, void (*progress)(uint32_t, uint32_t)) {
+    render_unload();
+    cur = scene;
+    stats.objects_total = scene->count;
+    /* failed ids, so a shared unsupported mesh is only tried once */
+    uint32_t *failed = malloc((scene->count ? scene->count * 4 : 1) * sizeof *failed), nfailed = 0;
+    if (!failed) return AC_E_NOMEM;
+    /* coarsest levels first: if memory runs out, every object still has something to show */
+    for (int level = 3; level >= 0; level--) {
+        for (uint32_t i = 0; i < scene->count; i++) {
+            uint32_t id = scene->objects[i].mesh[level];
+            if (progress && !(i & 31)) progress((3 - level) * scene->count + i, 4 * scene->count);
+            if (!id || find_mesh(id)) continue;
+            uint32_t k = 0;
+            while (k < nfailed && failed[k] != id) k++;
+            if (k < nfailed) continue;
+            if (!load_mesh(pack, shared, id)) failed[nfailed++] = id;
+        }
+    }
+    stats.mesh_failures = nfailed;
+    free(failed);
+    return AC_OK;
+}
+
+void render_start_camera(camera *cam) {
+    float x = 0, y = 0, z = 0;
+    uint32_t n = cur ? cur->count : 0;
+    for (uint32_t i = 0; i < n; i++) {
+        x += cur->objects[i].m[12];
+        y += cur->objects[i].m[13];
+        z += cur->objects[i].m[14];
+    }
+    if (n) x /= n, y /= n, z /= n;
+    *cam = (camera){x - 18.0f, y, z + 7.0f, 0.0f, -0.3f};
+}
+
+static void set_row(C3D_FVec *r, float x, float y, float z, float w) { r->x = x, r->y = y, r->z = z, r->w = w; }
+
+void render_frame(const camera *cam) {
+    float cy = cosf(cam->yaw), sy = sinf(cam->yaw), cp = cosf(cam->pitch), sp = sinf(cam->pitch);
+    float f[3] = {cp * cy, cp * sy, sp};              /* forward, Z-up world */
+    float s[3] = {sy, -cy, 0};                        /* right */
+    float u[3] = {-sp * cy, -sp * sy, cp};            /* up */
+    float eye[3] = {cam->x, cam->y, cam->z};
+    C3D_Mtx view, proj, projview;
+    Mtx_Identity(&view);
+    set_row(&view.r[0], s[0], s[1], s[2], -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]));
+    set_row(&view.r[1], u[0], u[1], u[2], -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]));
+    set_row(&view.r[2], -f[0], -f[1], -f[2], f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2]);
+    Mtx_PerspTilt(&proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop, 0.3f, VIEW_DISTANCE * 1.5f, false);
+    Mtx_Multiply(&projview, &proj, &view);
+
+    stats.objects_drawn = stats.triangles = 0;
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x87AFD7FF, 0);
+    C3D_FrameDrawOn(target);
+    C3D_BindProgram(&program);
+    C3D_CullFace(GPU_CULL_NONE);
+
+    C3D_AttrInfo *attr = C3D_GetAttrInfo();
+    AttrInfo_Init(attr);
+    AttrInfo_AddLoader(attr, 0, GPU_SHORT, 4);         /* position + scale */
+    AttrInfo_AddLoader(attr, 1, GPU_UNSIGNED_BYTE, 4); /* normal */
+    AttrInfo_AddLoader(attr, 2, GPU_SHORT, 2);         /* uv */
+
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, u_projview, &projview);
+
+    const C3D_Tex *bound = NULL;
+    uint32_t draws = 0;
+    for (uint32_t i = 0; cur && i < cur->count && draws < MAX_DRAWS; i++) {
+        const ac_object *o = &cur->objects[i];
+        float d[3] = {o->m[12] - eye[0], o->m[13] - eye[1], o->m[14] - eye[2]};
+        float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        uint32_t id = ac_object_lod(o, dist);
+        gpu_mesh *g = id ? find_mesh(id) : NULL;
+        for (int k = 3; !g && k >= 0; k--) /* finer level missing: use whatever was uploaded */
+            if (o->mesh[k]) g = find_mesh(o->mesh[k]);
+        if (!g) continue;
+        float scale = 0;
+        for (int c = 0; c < 3; c++) {
+            const float *a = &o->m[4 * c];
+            float l = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+            if (l > scale) scale = l;
+        }
+        float radius = g->radius * sqrtf(scale);
+        float ahead = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
+        /* bounding sphere against the far distance and a cone around the view (half diagonal ~45 deg) */
+        if (dist - radius > VIEW_DISTANCE || ahead < -radius) continue;
+        float side = sqrtf(fmaxf(dist * dist - ahead * ahead, 0));
+        if (side - ahead * 1.05f > radius * 1.45f) continue;
+
+        C3D_Mtx model;
+        Mtx_Identity(&model);
+        for (int row = 0; row < 3; row++) set_row(&model.r[row], o->m[row], o->m[4 + row], o->m[8 + row], o->m[12 + row]);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, u_model, &model);
+
+        C3D_BufInfo *buf = C3D_GetBufInfo();
+        BufInfo_Init(buf);
+        /* position, normal, 8 bytes skipped (tangent, color), uv */
+        BufInfo_Add(buf, g->vertices, AC_VERTEX_STRIDE, 4, 0x2D10);
+        for (uint32_t k = 0; k < g->nsections && draws < MAX_DRAWS; k++) {
+            if (!g->sections[k].tris) continue;
+            gpu_texture *t = g->texture[k] >= 0 ? textures[g->texture[k]] : NULL;
+            C3D_Tex *tex = t ? &t->tex : &white;
+            if (tex != bound) {
+                C3D_TexBind(0, tex);
+                C3D_AlphaTest(t && t->alpha, GPU_GREATER, 0x40);
+                bound = tex;
+            }
+            C3D_DrawElements(GPU_TRIANGLES, (int)g->sections[k].tris * 3, C3D_UNSIGNED_SHORT,
+                             (const u16 *)g->indices + g->sections[k].first);
+            stats.triangles += g->sections[k].tris;
+            draws++;
+        }
+        stats.objects_drawn++;
+    }
+    C3D_FrameEnd(0);
+}
