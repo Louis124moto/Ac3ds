@@ -99,7 +99,7 @@ ac_err ac_container_open(ac_container *c, const ac_io *io, uint64_t off) {
     ac_err err = AC_OK;
     memset(c, 0, sizeof *c);
     c->io = io;
-    c->cached = UINT32_MAX;
+    for (int i = 0; i < AC_CACHE_SLOTS; i++) c->slot[i].chunk = UINT32_MAX;
     TRY(rd(io, off, h, 17));
     if (ac_rd64(h) != CONTAINER_MAGIC) return AC_E_FORMAT;
     if (h[10] > 1) return AC_E_UNSUPPORTED; /* codec: only LZO1X variants */
@@ -125,9 +125,8 @@ ac_err ac_container_open(ac_container *c, const ac_io *io, uint64_t off) {
     c->nchunks = n;
     c->total = (uint32_t)total;
     c->end = pos;
-    c->cache = malloc(c->cache_cap ? c->cache_cap : 1);
     c->scratch = malloc(c->scratch_cap + 4u);
-    if (!c->cache || !c->scratch) { err = AC_E_NOMEM; goto fail; }
+    if (!c->scratch) { err = AC_E_NOMEM; goto fail; }
     free(table);
     return AC_OK;
 fail:
@@ -138,21 +137,37 @@ fail:
 
 void ac_container_close(ac_container *c) {
     free(c->chunks);
-    free(c->cache);
+    for (int i = 0; i < AC_CACHE_SLOTS; i++) free(c->slot[i].data);
     free(c->scratch);
     memset(c, 0, sizeof *c);
 }
 
-static ac_err load_chunk(ac_container *c, uint32_t i) {
+static ac_err load_chunk(ac_container *c, uint32_t i, const uint8_t **out) {
     const ac_chunk *k = &c->chunks[i];
-    if (c->cached == i) return AC_OK;
-    c->cached = UINT32_MAX;
+    int victim = 0;
+    for (int s = 0; s < AC_CACHE_SLOTS; s++) {
+        if (c->slot[s].chunk == i) {
+            c->slot[s].used = ++c->clock;
+            *out = c->slot[s].data;
+            return AC_OK;
+        }
+        if (c->slot[s].used < c->slot[victim].used) victim = s;
+    }
+    if (!c->slot[victim].data) { /* slots are allocated on first use */
+        c->slot[victim].data = malloc(c->cache_cap ? c->cache_cap : 1);
+        if (!c->slot[victim].data) return AC_E_NOMEM;
+    }
+    uint8_t *dst = c->slot[victim].data;
+    c->slot[victim].chunk = UINT32_MAX;
     ac_err e = rd(c->io, k->file_at, c->scratch, k->packed + 4u);
     if (e) return e;
     if (ac_adler32_init0(c->scratch + 4, k->packed) != ac_rd32(c->scratch)) return AC_E_CHECKSUM;
-    if (k->packed == k->raw) memcpy(c->cache, c->scratch + 4, k->raw); /* stored */
-    else if ((e = ac_lzo1x(c->scratch + 4, k->packed, c->cache, k->raw))) return e;
-    c->cached = i;
+    if (k->packed == k->raw) memcpy(dst, c->scratch + 4, k->raw); /* stored */
+    else if ((e = ac_lzo1x(c->scratch + 4, k->packed, dst, k->raw))) return e;
+    c->slot[victim].chunk = i;
+    c->slot[victim].used = ++c->clock;
+    c->decodes++;
+    *out = dst;
     return AC_OK;
 }
 
@@ -171,9 +186,10 @@ ac_err ac_container_read(ac_container *c, uint32_t at, void *dst, uint32_t n) {
         uint32_t skip = at - k->raw_at;
         uint32_t take = k->raw - skip < n ? k->raw - skip : n;
         if (take) {
-            ac_err e = load_chunk(c, lo);
+            const uint8_t *data;
+            ac_err e = load_chunk(c, lo, &data);
             if (e) return e;
-            memcpy(out, c->cache + skip, take);
+            memcpy(out, data + skip, take);
             out += take;
             at += take;
             n -= take;
@@ -286,7 +302,8 @@ ac_err ac_forge_verify_entry(const ac_forge *f, uint32_t entry) {
     for (int k = 0; k < 2; k++) {
         ac_container c;
         ac_err e = ac_container_open(&c, &f->io, off);
-        for (uint32_t i = 0; !e && i < c.nchunks; i++) e = load_chunk(&c, i);
+        const uint8_t *data;
+        for (uint32_t i = 0; !e && i < c.nchunks; i++) e = load_chunk(&c, i, &data);
         off = c.end;
         ac_container_close(&c);
         if (e) return e;

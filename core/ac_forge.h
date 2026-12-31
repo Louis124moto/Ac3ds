@@ -23,7 +23,9 @@ void ac_forge_close(ac_forge *f);
 static inline const char *ac_forge_name(const ac_forge *f, uint32_t i) { return f->names + f->entries[i].name; }
 int ac_forge_find(const ac_forge *f, const char *name); /* -1 when absent */
 
-/* One compressed container: only the chunk table and one decoded chunk stay in memory. */
+/* One compressed container: only the chunk table and a few decoded chunks stay in memory.
+ * Several slots matter: entities and the objects they reference live far apart. */
+#define AC_CACHE_SLOTS 4
 typedef struct {
     uint32_t raw_at;  /* offset in the decompressed stream */
     uint64_t file_at; /* offset of the chunk's u32 checksum */
@@ -35,8 +37,10 @@ typedef struct {
     ac_chunk *chunks;
     uint32_t nchunks, total;
     uint64_t end; /* file offset just past the container */
-    uint8_t *cache, *scratch;
-    uint32_t cache_cap, scratch_cap, cached; /* cached == UINT32_MAX: nothing */
+    struct { uint8_t *data; uint32_t chunk, used; } slot[AC_CACHE_SLOTS]; /* chunk UINT32_MAX: empty */
+    uint8_t *scratch;
+    uint32_t cache_cap, scratch_cap, clock;
+    uint32_t decodes; /* chunks decompressed so far */
 } ac_container;
 
 ac_err ac_container_open(ac_container *c, const ac_io *io, uint64_t off);

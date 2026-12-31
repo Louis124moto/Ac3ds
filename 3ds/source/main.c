@@ -143,7 +143,7 @@ static void view_scene(const ac_forge *forge, int entry) {
             printf("SELECT: reset      B: back\n");
         }
     }
-    gspWaitForVBlank();
+    render_clear();
 out:
     render_unload();
     ac_scene_free(&scene);

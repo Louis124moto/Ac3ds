@@ -1,5 +1,13 @@
 # TODO
 
+## Next steps (in this order)
+
+1. Run `forgetool verify` and `forgetool scenes` on a real `DataPC_Masyaf.forge`; fix what fails.
+2. Run the 3DSX on a New 3DS with that file: note load time, memory, CPU/GPU ms, the top-edge line.
+3. Fill the gaps the counters report (meshes in other entries, skinned meshes, 32-bit index meshes).
+4. Stream neighbouring cells around the camera; ETC1 textures to fit more in memory.
+5. Collision (`MeshShape`/`BoxShape`), then a walking player, then port movement behaviour.
+
 This file tracks actual work. Items are not complete until their acceptance criteria have evidence.
 
 ## 0. Repository foundation
@@ -8,7 +16,7 @@ This file tracks actual work. Items are not complete until their acceptance crit
 - [x] Add project documentation and reference-project inventory.
 - [x] Establish branch naming and upstream attribution conventions.
 - [ ] Add contribution rules and third-party license tracking.
-- [ ] Add CI baseline for formatting, static checks, and host-side tests.
+- [ ] Add CI baseline for formatting, static checks, and host-side tests. (workflow added: build + tests; no formatting/static checks)
 
 ## 1. Reference research
 
@@ -20,8 +28,8 @@ This file tracks actual work. Items are not complete until their acceptance crit
 
 ## 2. New 3DS technical baseline
 
-- [ ] Record target SDK/toolchain versions and reproducible build instructions.
-- [ ] Create a minimal native New 3DS homebrew application.
+- [x] Record target SDK/toolchain versions and reproducible build instructions.
+- [x] Create a minimal native New 3DS homebrew application.
 - [ ] Verify CIA and 3DSX packaging.
 - [ ] Add runtime diagnostics for CPU time, memory, GPU workload, and storage.
 - [ ] Establish emulator and physical-device test procedures.
@@ -39,18 +47,18 @@ This file tracks actual work. Items are not complete until their acceptance crit
 
 - [ ] Inventory executable/platform dependencies.
 - [ ] Define CPU/runtime strategy for ARM11.
-- [ ] Define filesystem and archive access.
-- [ ] Define input mapping for New 3DS controls.
+- [x] Define filesystem and archive access.
+- [x] Define input mapping for New 3DS controls. (viewer controls only)
 - [ ] Define audio/video compatibility strategy.
 - [ ] Prototype scene loading and streaming.
-- [ ] Prototype PICA200 rendering path.
+- [x] Prototype PICA200 rendering path.
 - [ ] Profile memory, draw calls, CPU cost, and frame pacing.
 - [ ] Implement gameplay systems only after their dependencies are understood.
 
 ## 5. Quality and release
 
-- [ ] Automated host-side tests.
-- [ ] Emulator smoke tests.
+- [x] Automated host-side tests.
+- [x] Emulator smoke tests.
 - [ ] Physical New 3DS test matrix.
 - [ ] CIA installation and launch test.
 - [ ] 3DSX launch test.

@@ -1,0 +1,13 @@
+# files on the SD card: 0 = corrupt, 1 = large synthetic scene (names sorted by creation)
+wait 240
+shot s1_menu
+tap A
+wait 60
+shot s2_first
+tap B
+tap DOWN
+tap A
+wait 60
+tap A
+wait 420
+shot s3_second

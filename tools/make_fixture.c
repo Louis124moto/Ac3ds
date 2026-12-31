@@ -112,7 +112,9 @@ static void entity(buf *e, uint32_t id, float x, float y, float z, float sx, flo
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return fprintf(stderr, "usage: %s out.forge\n", argv[0]), 2;
+    if (argc < 2 || argc > 3) return fprintf(stderr, "usage: %s out.forge [pillars]\n", argv[0]), 2;
+    int pillars = argc == 3 ? atoi(argv[2]) : 12;
+    if (pillars < 1 || pillars > 4000) return fprintf(stderr, "pillars: 1..4000\n"), 2;
     if (lzo_init() != LZO_E_OK) return 1;
     pack p = {0};
     buf b = {0};
@@ -128,11 +130,13 @@ int main(int argc, char **argv) {
     u32(&b, ID_SPEC); u32(&b, ac_crc32("TextureMapSpec")); u32(&b, ID_TEXTURE); RES(ID_SPEC, "TextureMapSpec", "Synthetic_DiffuseMapSpec");
     checker_texture(&b); RES(ID_TEXTURE, "TextureMap", "Synthetic_Diffuse");
     entity(&b, ID_ENTITY, 0, 0, -1.5f, 12, 12, 0.5f, ID_MESH); RES(ID_ENTITY, "Entity", "Ground");
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < pillars; i++) {
         char name[32];
         float a = (float)i * 0.5235988f, h = 1.0f + (float)(i % 3);
         snprintf(name, sizeof name, "Pillar_%02d", i);
-        entity(&b, ID_ENTITY + 1 + i, 8 * cosf(a), 8 * sinf(a), h - 1, 0.7f, 0.7f, h, i & 1 ? ID_LOD : ID_MESH);
+        /* rings of twelve, 3 m apart */
+        float ring = 8 + 3 * (float)(i / 12);
+        entity(&b, ID_ENTITY + 1 + i, ring * cosf(a), ring * sinf(a), h - 1, 0.7f, 0.7f, h, i & 1 ? ID_LOD : ID_MESH);
         RES(ID_ENTITY + 1 + i, "Entity", name);
     }
 

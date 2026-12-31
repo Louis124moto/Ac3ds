@@ -77,6 +77,13 @@ void render_unload(void) {
     memset(&stats, 0, sizeof stats);
 }
 
+void render_clear(void) {
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
+    C3D_FrameDrawOn(target);
+    C3D_FrameEnd(0);
+}
+
 void render_exit(void) {
     render_unload();
     C3D_TexDelete(&white);

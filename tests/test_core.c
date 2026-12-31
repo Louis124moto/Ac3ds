@@ -109,6 +109,9 @@ static void test_fixture(const char *path) {
         CHECK(ac_object_lod(&s.objects[2], 9000) == 100); /* last level beyond its range */
     }
     ac_scene_free(&s);
+    /* reading entities must not decompress the same chunks over and over */
+    CHECK(p.data.decodes <= 2 * p.data.nchunks);
+    printf("chunks: %u, decompressions: %u\n", (unsigned)p.data.nchunks, (unsigned)p.data.decodes);
 
     /* a flipped bit in the last chunk is caught by its checksum */
     FILE *in = fopen(path, "rb");

@@ -15,6 +15,8 @@ void render_exit(void);
 /* Uploads every mesh and diffuse texture the scene needs. `progress` may be NULL. */
 ac_err render_load(ac_pack *pack, ac_pack *shared, const ac_scene *scene, void (*progress)(uint32_t done, uint32_t total));
 void render_unload(void);
+/* Blanks the top screen (menus only use the bottom one). */
+void render_clear(void);
 void render_start_camera(camera *cam);
 void render_frame(const camera *cam);
 const render_stats *render_get_stats(void);

@@ -33,6 +33,8 @@ The New 3DS has a constrained ARM11 CPU, memory budget, and PICA200 GPU. Archite
 
 ## Current status
 
-Repository bootstrap only. No game port, extraction pipeline, renderer, or runtime is implemented yet.
+A native archive and scene **viewer** builds (3DSX and CIA) and passes tests in an emulator with a
+synthetic scene. It has not been tried with real game data or on hardware, and it is not the game.
+Details and build instructions: [docs/PORTING.md](docs/PORTING.md).
 
 See [TODO.md](TODO.md) for the tracked work and [docs/REFERENCE_PROJECTS.md](docs/REFERENCE_PROJECTS.md) for the isolated reference-project inventory.

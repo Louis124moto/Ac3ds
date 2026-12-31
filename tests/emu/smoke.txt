@@ -1,0 +1,23 @@
+wait 240
+shot 1_menu
+tap A
+wait 40
+shot 2_entries
+tap A
+wait 180
+shot 3_scene
+pad 0 0 16000 0 45
+wait 30
+shot 4_turned
+tap SELECT
+pad 0 -32000 0 0 60
+wait 30
+shot 5_moved
+tap B
+tap Y
+wait 60
+shot 6_verify
+tap B
+tap B
+wait 30
+shot 7_back
