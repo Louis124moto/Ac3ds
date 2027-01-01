@@ -96,15 +96,15 @@ void render_exit(void) {
 
 const render_stats *render_get_stats(void) { return &stats; }
 
-static void upload_texture(ac_pack *p, ac_pack *shared, gpu_texture *g) {
-    ac_pack *owner = p;
-    const ac_resource *r = ac_pack_by_id(p, g->id);
-    if (!r && shared) { r = ac_pack_by_id(shared, g->id); owner = shared; }
+static void upload_texture(ac_pack *p, gpu_texture *g) {
+    ac_pack *owner;
+    const ac_resource *r = ac_pack_resolve(p, g->id, &owner);
     if (!r || r->class_hash != ac_crc32("TextureMap")) return;
+    uint32_t size = r->payload_size;
     uint8_t *d = ac_pack_load(owner, r, NULL);
     ac_texture t;
     ac_tiled_info info;
-    if (d && !ac_texture_parse(d, r->payload_size, &t) && !ac_texture_to_pica(&t, MAX_TEXTURE, NULL, &info) &&
+    if (d && !ac_texture_parse(d, size, &t) && !ac_texture_to_pica(&t, MAX_TEXTURE, NULL, &info) &&
         linearSpaceFree() > LINEAR_RESERVE + 2u * info.width * info.height &&
         C3D_TexInit(&g->tex, info.width, info.height, info.rgba4 ? GPU_RGBA4 : GPU_RGB565)) {
         ac_texture_to_pica(&t, MAX_TEXTURE, g->tex.data, &info);
@@ -117,8 +117,8 @@ static void upload_texture(ac_pack *p, ac_pack *shared, gpu_texture *g) {
     free(d);
 }
 
-static int texture_for(ac_pack *p, ac_pack *shared, uint32_t material) {
-    uint32_t id = ac_material_diffuse(p, shared, material);
+static int texture_for(ac_pack *p, uint32_t material) {
+    uint32_t id = ac_material_diffuse(p, material);
     if (!id) return -1;
     for (uint32_t i = 0; i < ntextures; i++)
         if (textures[i]->id == id) return textures[i]->ok ? (int)i : -1;
@@ -132,7 +132,7 @@ static int texture_for(ac_pack *p, ac_pack *shared, uint32_t material) {
     gpu_texture *g = calloc(1, sizeof *g);
     if (!g) return -1;
     g->id = id;
-    upload_texture(p, shared, g);
+    upload_texture(p, g);
     textures[ntextures] = g;
     if (g->ok) stats.textures++; else stats.texture_failures++;
     ntextures++;
@@ -158,7 +158,7 @@ static float mesh_radius(const ac_draw_mesh *m) {
 }
 
 /* Moves a batched mesh into GPU memory; takes the section table over. */
-static bool upload_mesh(ac_pack *p, ac_pack *shared, uint32_t id, ac_draw_mesh *m) {
+static bool upload_mesh(ac_pack *p, uint32_t id, ac_draw_mesh *m) {
     size_t vb = (size_t)m->nverts * m->stride, ib = (size_t)m->nindices * 2;
     if (nmeshes == cap_meshes) {
         uint32_t cap = cap_meshes ? cap_meshes * 2 : 64;
@@ -188,32 +188,34 @@ static bool upload_mesh(ac_pack *p, ac_pack *shared, uint32_t id, ac_draw_mesh *
     g->nsections = m->nsections;
     g->sections = m->sections;
     m->sections = NULL;
-    for (uint32_t k = 0; k < g->nsections; k++) g->texture[k] = texture_for(p, shared, g->sections[k].material);
+    for (uint32_t k = 0; k < g->nsections; k++) g->texture[k] = texture_for(p, g->sections[k].material);
     nmeshes++;
     stats.meshes++;
     return true;
 }
 
 /* Returns false when the mesh cannot be drawn (unsupported or out of memory). */
-static bool load_mesh(ac_pack *p, ac_pack *shared, uint32_t id) {
-    const ac_resource *r = ac_pack_by_id(p, id);
+static bool load_mesh(ac_pack *p, uint32_t id) {
+    ac_pack *owner;
+    const ac_resource *r = ac_pack_resolve(p, id, &owner);
     if (!r || r->class_hash != ac_crc32("Mesh")) return false;
-    uint8_t *d = ac_pack_load(p, r, NULL);
+    uint32_t size = r->payload_size;
+    uint8_t *d = ac_pack_load(owner, r, NULL);
     ac_mesh m;
     ac_draw_mesh draw;
     bool ok = false;
-    if (d && !ac_mesh_parse(d, r->payload_size, &m) && m.nverts && m.nindices &&
+    if (d && !ac_mesh_parse(d, size, &m) && m.nverts && m.nindices &&
         !ac_mesh_batch(&m, AC_MAX_BATCH_VERTS, &draw)) {
         free(d);
         d = NULL;
-        if (draw.nindices) ok = upload_mesh(p, shared, id, &draw);
+        if (draw.nindices) ok = upload_mesh(p, id, &draw);
         ac_draw_mesh_free(&draw);
     }
     free(d);
     return ok;
 }
 
-ac_err render_load(ac_pack *pack, ac_pack *shared, const ac_scene *scene, void (*progress)(uint32_t, uint32_t)) {
+ac_err render_load(ac_pack *pack, const ac_scene *scene, void (*progress)(uint32_t, uint32_t)) {
     render_unload();
     cur = scene;
     stats.objects_total = scene->count;
@@ -229,7 +231,7 @@ ac_err render_load(ac_pack *pack, ac_pack *shared, const ac_scene *scene, void (
             uint32_t k = 0;
             while (k < nfailed && failed[k] != id) k++;
             if (k < nfailed) continue;
-            if (!load_mesh(pack, shared, id)) failed[nfailed++] = id;
+            if (!load_mesh(pack, id)) failed[nfailed++] = id;
         }
     }
     stats.mesh_failures = nfailed;

@@ -55,7 +55,7 @@ typedef struct {
 ac_err ac_texture_to_pica(const ac_texture *t, uint32_t max_dim, uint16_t *out, ac_tiled_info *info);
 
 /* Material -> TextureSet -> "Diffuse" TextureMapSpec -> TextureMap id (0 if not resolvable in `p`). */
-uint32_t ac_material_diffuse(ac_pack *p, ac_pack *shared, uint32_t material_id);
+uint32_t ac_material_diffuse(ac_pack *p, uint32_t material_id);
 
 typedef struct {
     float m[16];       /* column-major; translation in m[12..14]; game space is Z-up */

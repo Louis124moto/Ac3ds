@@ -17,6 +17,7 @@ R+ZR to sprint.
 | Static mesh, TextureMap (BC1/BC3 → RGB565/RGBA4), material chain, entity placement, LOD | `core/ac_assets.c` | synthetic archive only |
 | Skinned meshes (drawn in bind pose) and meshes over 65535 vertices (cut into u16 batches) | `core/ac_assets.c` | synthetic archive and units; emulator |
 | Collision shapes (mesh, box, hull, capsule, list), grid, walking character | `core/ac_collide.c` | unit worlds and synthetic archive; emulator walk |
+| Objects stored in other entries of the same archive, found by id (index of every table of contents, built on first need) | `core/ac_forge.c` | synthetic two-entry archive; emulator |
 | Browser, verification, viewer | `3ds/source/` | Azahar emulator (software renderer) |
 
 **Never tested: real game data, real hardware, CIA installation.** The format layouts come from the

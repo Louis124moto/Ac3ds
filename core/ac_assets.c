@@ -237,27 +237,22 @@ ac_err ac_texture_to_pica(const ac_texture *t, uint32_t max_dim, uint16_t *out, 
 
 /* ---- Material -> diffuse TextureMap ------------------------------------------------------- */
 
-static const ac_resource *find_in(ac_pack *p, ac_pack *shared, uint32_t id, ac_pack **owner) {
-    const ac_resource *r = ac_pack_by_id(p, id);
-    *owner = p;
-    if (!r && shared) { r = ac_pack_by_id(shared, id); *owner = shared; }
-    return r;
-}
-
-uint32_t ac_material_diffuse(ac_pack *p, ac_pack *shared, uint32_t material_id) {
+uint32_t ac_material_diffuse(ac_pack *p, uint32_t material_id) {
     ac_pack *mo, *so, *to;
     uint32_t result = 0;
-    const ac_resource *mat = find_in(p, shared, material_id, &mo);
+    const ac_resource *mat = ac_pack_resolve(p, material_id, &mo);
     if (!mat || mat->class_hash != ac_crc32("Material")) return 0;
+    uint32_t msize = mat->payload_size;
     uint8_t *mb = ac_pack_load(mo, mat, NULL);
-    if (!mb || mat->payload_size < 16) { free(mb); return 0; }
-    const ac_resource *set = find_in(p, shared, ac_rd32(mb + 12), &so);
+    if (!mb || msize < 16) { free(mb); return 0; }
+    const ac_resource *set = ac_pack_resolve(p, ac_rd32(mb + 12), &so);
     free(mb);
     if (!set || set->class_hash != ac_crc32("TextureSet")) return 0;
+    uint32_t ssize = set->payload_size;
     uint8_t *sb = ac_pack_load(so, set, NULL);
     if (!sb) return 0;
-    for (uint32_t o = 8; o + 4 <= set->payload_size && !result; o += 4) {
-        const ac_resource *spec = find_in(p, shared, ac_rd32(sb + o), &to);
+    for (uint32_t o = 8; o + 4 <= ssize && !result; o += 4) {
+        const ac_resource *spec = ac_pack_resolve(p, ac_rd32(sb + o), &to);
         if (!spec || spec->class_hash != ac_crc32("TextureMapSpec") || !strstr(spec->name, "Diffuse")) continue;
         uint8_t *tb = ac_pack_load(to, spec, NULL);
         if (tb && spec->payload_size >= 4) result = ac_rd32(tb + spec->payload_size - 4);
@@ -311,16 +306,18 @@ static ac_err entity_body(void *ctx, const uint8_t *b, size_t n) {
             break;
         }
     if (!drawable || !ac_entity_placement(b, n, o.m)) { s->without_visual++; return AC_OK; }
-    const ac_resource *r = ac_pack_by_id(p, drawable);
+    ac_pack *owner;
+    const ac_resource *r = ac_pack_resolve(p, drawable, &owner);
     if (r && r->class_hash == ac_crc32("Mesh")) {
         o.mesh[0] = drawable;
         o.distance[0] = 1e9f;
     } else if (r && r->class_hash == ac_crc32("LODSelector")) {
         ac_err e;
-        uint8_t *d = ac_pack_load(p, r, &e);
+        uint32_t rsize = r->payload_size;
+        uint8_t *d = ac_pack_load(owner, r, &e);
         if (!d) return e;
         uint32_t lodd = ac_crc32("LODDescriptor");
-        int ok = r->payload_size >= 12 + 5 * 21;
+        int ok = rsize >= 12 + 5 * 21;
         for (int k = 0; ok && k < 4; k++) {
             const uint8_t *q = d + 12 + 21 * k;
             if (ac_rd32(q + 4) != lodd) ok = 0;
@@ -328,7 +325,7 @@ static ac_err entity_body(void *ctx, const uint8_t *b, size_t n) {
         }
         free(d);
         if (!ok) { s->unsupported++; return AC_OK; }
-    } else { /* cloth, particles, lights, or a mesh stored in another cell */
+    } else { /* cloth, particles, lights, or an id found nowhere */
         s->unsupported++;
         return AC_OK;
     }

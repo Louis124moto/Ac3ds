@@ -365,7 +365,7 @@ ac_err ac_shape_parse(const uint8_t *d, size_t n, ac_tri_fn emit, void *ctx) {
 
 typedef struct {
     ac_world *w;
-    ac_pack *p, *shared;
+    ac_pack *p;
     float m[16];
 } loader;
 
@@ -396,14 +396,14 @@ static ac_err entity_collision(void *ctx, const uint8_t *b, size_t n) {
             for (int r = 0; r < 4; r++)
                 l->m[4 * c + r] = place[r] * rb[4 * c] + place[4 + r] * rb[4 * c + 1] + place[8 + r] * rb[4 * c + 2] +
                                   place[12 + r] * rb[4 * c + 3];
-        ac_pack *owner_pack = l->p;
-        const ac_resource *r = ac_pack_by_id(l->p, id);
-        if (!r && l->shared) r = ac_pack_by_id(l->shared, id), owner_pack = l->shared;
+        ac_pack *owner_pack;
+        const ac_resource *r = ac_pack_resolve(l->p, id, &owner_pack);
         if (!r) { l->w->failed_shapes++; continue; }
         ac_err e;
+        uint32_t size = r->payload_size;
         uint8_t *d = ac_pack_load(owner_pack, r, &e);
         if (!d) return e;
-        e = ac_shape_parse(d, r->payload_size, emit_world, l);
+        e = ac_shape_parse(d, size, emit_world, l);
         free(d);
         if (e == AC_E_NOMEM) return e;
         if (e) l->w->failed_shapes++;
@@ -412,8 +412,8 @@ static ac_err entity_collision(void *ctx, const uint8_t *b, size_t n) {
     return AC_OK;
 }
 
-ac_err ac_world_load(ac_world *w, ac_pack *p, ac_pack *shared) {
-    loader l = {w, p, shared, {0}};
+ac_err ac_world_load(ac_world *w, ac_pack *p) {
+    loader l = {w, p, {0}};
     memset(w, 0, sizeof *w);
     ac_err e = ac_for_each_entity(p, entity_collision, &l);
     if (!e) e = ac_world_build(w);

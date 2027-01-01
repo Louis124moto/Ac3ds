@@ -292,6 +292,125 @@ uint8_t *ac_pack_load(ac_pack *p, const ac_resource *r, ac_err *err) {
     return b;
 }
 
+/* ---- library ------------------------------------------------------------------------------ */
+
+#define MAX_REFS (1u << 20)
+
+void ac_library_init(ac_library *l, const ac_forge *f) {
+    memset(l, 0, sizeof *l);
+    l->f = f;
+    for (int i = 0; i < AC_LIB_OPEN; i++) l->open[i].entry = UINT32_MAX;
+}
+
+void ac_library_close(ac_library *l) {
+    for (int i = 0; i < AC_LIB_OPEN; i++) ac_pack_close(&l->open[i].pack);
+    free(l->refs);
+    ac_library_init(l, l->f);
+}
+
+/* Adds one stored file's table of contents. Files that are not packs or are damaged are skipped. */
+static void index_entry(ac_library *l, uint32_t entry) {
+    const ac_forge *f = l->f;
+    uint8_t h[8], *t = NULL;
+    ac_container toc;
+    uint64_t start = f->entries[entry].offset + FILEDATA_HEADER;
+    if (rd(&f->io, start, h, 8) || ac_rd64(h) != CONTAINER_MAGIC || ac_container_open(&toc, &f->io, start)) return;
+    uint32_t n = 0;
+    if (toc.total >= 2 && (t = malloc(toc.total)) && !ac_container_read(&toc, 0, t, toc.total)) n = ac_rd16(t);
+    if (t && n && toc.total == 2 + 8 * n && l->count + n <= MAX_REFS) {
+        if (l->count + n > l->cap) {
+            uint32_t cap = (l->count + n) * 2;
+            ac_ref *g = realloc(l->refs, cap * sizeof *g);
+            if (g) l->refs = g, l->cap = cap;
+        }
+        if (l->count + n <= l->cap) {
+            uint64_t at = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t size = ac_rd32(t + 6 + 8 * i);
+                if (size < 12 || at + size > MAX_STREAM) break;
+                l->refs[l->count++] = (ac_ref){ac_rd32(t + 2 + 8 * i), entry, (uint32_t)at, size};
+                at += size;
+            }
+        }
+    }
+    free(t);
+    ac_container_close(&toc);
+}
+
+static int cmp_ref(const void *a, const void *b) {
+    const ac_ref *x = a, *y = b;
+    if (x->id != y->id) return x->id < y->id ? -1 : 1;
+    return x->entry < y->entry ? -1 : x->entry > y->entry;
+}
+
+static ac_pack *library_pack(ac_library *l, uint32_t entry) {
+    int victim = 0;
+    for (int i = 0; i < AC_LIB_OPEN; i++) {
+        if (l->open[i].entry == entry) {
+            l->open[i].used = ++l->clock;
+            return &l->open[i].pack;
+        }
+        if (l->open[i].used < l->open[victim].used) victim = i;
+    }
+    const ac_forge *f = l->f;
+    ac_pack *p = &l->open[victim].pack;
+    ac_container toc;
+    ac_pack_close(p);
+    l->open[victim].entry = UINT32_MAX;
+    if (ac_container_open(&toc, &f->io, f->entries[entry].offset + FILEDATA_HEADER)) return NULL;
+    uint64_t data = toc.end;
+    ac_container_close(&toc);
+    if (ac_container_open(&p->data, &f->io, data)) return NULL;
+    l->open[victim].entry = entry;
+    l->open[victim].used = ++l->clock;
+    return p;
+}
+
+static const ac_resource *library_find(ac_library *l, uint32_t id, ac_pack **owner) {
+    if (!l->built) {
+        for (uint32_t i = 0; i < l->f->count; i++) {
+            if (l->progress && !(i & 15)) l->progress(i, l->f->count);
+            index_entry(l, i);
+        }
+        if (l->count) qsort(l->refs, l->count, sizeof *l->refs, cmp_ref);
+        l->built = 1;
+    }
+    uint32_t lo = 0, hi = l->count;
+    while (lo < hi) { /* first record with this id */
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (l->refs[mid].id < id) lo = mid + 1; else hi = mid;
+    }
+    if (lo == l->count || l->refs[lo].id != id) return NULL;
+    const ac_ref *ref = &l->refs[lo];
+    ac_pack *p = library_pack(l, ref->entry);
+    uint8_t rh[12];
+    if (!p || ref->size > p->data.total || ref->at > p->data.total - ref->size ||
+        ac_container_read(&p->data, ref->at, rh, 12))
+        return NULL;
+    ac_resource *r = &l->res[l->next++ % AC_LIB_RESOURCES];
+    r->id = id;
+    r->at = ref->at;
+    r->size = ref->size;
+    r->class_hash = ac_rd32(rh);
+    r->payload_size = ac_rd32(rh + 4);
+    uint32_t nl = ac_rd32(rh + 8);
+    if (r->payload_size > r->size || nl > r->size - 12) return NULL;
+    r->payload_at = r->at + r->size - r->payload_size;
+    uint32_t keep = nl < sizeof r->name - 1 ? nl : (uint32_t)sizeof r->name - 1;
+    if (ac_container_read(&p->data, r->at + 12, r->name, keep)) return NULL;
+    r->name[keep] = 0;
+    l->found++;
+    *owner = p;
+    return r;
+}
+
+const ac_resource *ac_pack_resolve(ac_pack *p, uint32_t id, ac_pack **owner) {
+    *owner = p;
+    const ac_resource *r = ac_pack_by_id(p, id);
+    if (!r && id && p->library) r = library_find(p->library, id, owner);
+    return r;
+}
+
 ac_err ac_forge_verify_entry(const ac_forge *f, uint32_t entry) {
     uint8_t h[8];
     if (entry >= f->count) return AC_E_FORMAT;

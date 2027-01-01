@@ -249,12 +249,20 @@ static void test_fixture(const char *path) {
     ac_err e;
     CHECK(!stdio_open(&io, path));
     CHECK(ac_forge_open(&f, io) == AC_OK);
-    CHECK(f.count == 1);
+    CHECK(f.count == 2);
     int idx = ac_forge_find(&f, "Synthetic_Test_Scene");
     CHECK(idx == 0 && ac_forge_find(&f, "nope") < 0);
     CHECK(ac_forge_verify_entry(&f, 0) == AC_OK);
     CHECK(ac_pack_open(&p, &f, 0) == AC_OK);
-    CHECK(p.count == 21);
+    CHECK(p.count == 18);
+    static ac_library lib;
+    ac_library_init(&lib, &f);
+    CHECK(ac_forge_verify_entry(&f, 1) == AC_OK);
+    CHECK(!ac_pack_by_id(&p, 105));
+    ac_pack *owner;
+    CHECK(!ac_pack_resolve(&p, 105, &owner)); /* no library yet */
+    p.library = &lib;
+    CHECK(!ac_pack_resolve(&p, 999999, &owner) && !ac_pack_resolve(&p, 0, &owner));
 
     const ac_resource *r = ac_pack_by_id(&p, 100);
     CHECK(r && r->class_hash == ac_crc32("Mesh") && !strcmp(r->name, "SyntheticCube"));
@@ -277,9 +285,9 @@ static void test_fixture(const char *path) {
         free(bad);
     }
     free(d);
-    r = ac_pack_by_id(&p, 107);
-    CHECK(r != NULL);
-    d = ac_pack_load(&p, r, &e);
+    r = ac_pack_resolve(&p, 107, &owner);
+    CHECK(r && owner != &p && !strcmp(r->name, "SyntheticSkinnedCube"));
+    d = ac_pack_load(owner, r, &e);
     CHECK(d && ac_mesh_parse(d, r->payload_size, &m) == AC_OK && m.stride == 32 && m.nverts == 24 && m.index_size == 2);
     ac_draw_mesh draw;
     CHECK(ac_mesh_batch(&m, AC_MAX_BATCH_VERTS, &draw) == AC_OK);
@@ -307,9 +315,10 @@ static void test_fixture(const char *path) {
     }
     free(d);
 
-    CHECK(ac_material_diffuse(&p, NULL, 102) == 105);
-    r = ac_pack_by_id(&p, 105);
-    d = ac_pack_load(&p, r, &e);
+    CHECK(ac_material_diffuse(&p, 102) == 105);
+    r = ac_pack_resolve(&p, 105, &owner);
+    CHECK(r && owner != &p);
+    d = ac_pack_load(owner, r, &e);
     ac_texture t;
     ac_tiled_info info;
     static uint16_t tiled[64 * 64];
@@ -329,7 +338,7 @@ static void test_fixture(const char *path) {
     }
     ac_scene_free(&s);
     ac_world w;
-    CHECK(ac_world_load(&w, &p, NULL) == AC_OK);
+    CHECK(ac_world_load(&w, &p) == AC_OK);
     CHECK(w.bodies == 13 && !w.failed_shapes && w.count == 13 * 12);
     float z = 0;
     CHECK(ac_world_ground(&w, 0, 0, 50, -50, &z) && fabsf(z + 1.0f) < 1e-4f); /* top of the ground slab */
@@ -356,14 +365,23 @@ static void test_fixture(const char *path) {
     CHECK(fwrite(copy, 1, n, tmp) == n);
     ac_forge g;
     CHECK(ac_forge_open(&g, (ac_io){tmp, stdio_read, n}) == AC_OK);
-    CHECK(ac_forge_verify_entry(&g, 0) == AC_E_CHECKSUM);
+    CHECK(ac_forge_verify_entry(&g, 1) == AC_E_CHECKSUM);
     ac_forge_close(&g);
     for (size_t len = 0; len < n; len += 7) { /* truncated archives never crash */
         if (ac_forge_open(&g, (ac_io){tmp, stdio_read, len}) != AC_OK) continue;
-        CHECK(ac_forge_verify_entry(&g, 0) != AC_OK);
+        CHECK(ac_forge_verify_entry(&g, 0) != AC_OK || (g.count > 1 && ac_forge_verify_entry(&g, 1) != AC_OK));
+        ac_library cut;
+        ac_library_init(&cut, &g); /* indexing a truncated archive must not crash */
+        ac_pack none = {0};
+        none.library = &cut;
+        ac_pack *o;
+        const ac_resource *q = ac_pack_resolve(&none, 105, &o);
+        if (q) free(ac_pack_load(o, q, NULL));
+        ac_library_close(&cut);
         ac_forge_close(&g);
     }
     fclose(tmp);
+    ac_library_close(&lib);
     ac_pack_close(&p);
     ac_forge_close(&f);
     fclose(io.ctx);

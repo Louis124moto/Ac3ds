@@ -55,11 +55,13 @@ typedef struct {
 } ac_resource;
 
 /* A stored file holding serialized engine objects. */
+struct ac_library;
 typedef struct {
     ac_container data;
     ac_resource *res;
     uint32_t *by_id; /* indices into res sorted by id */
     uint32_t count;
+    struct ac_library *library; /* where ids missing here are looked up; may be NULL */
 } ac_pack;
 
 ac_err ac_pack_open(ac_pack *p, const ac_forge *f, uint32_t entry); /* AC_E_UNSUPPORTED: not a pack */
@@ -67,6 +69,27 @@ void ac_pack_close(ac_pack *p);
 const ac_resource *ac_pack_by_id(const ac_pack *p, uint32_t id);
 /* Returns a malloc'd payload (caller frees) or NULL with *err set. */
 uint8_t *ac_pack_load(ac_pack *p, const ac_resource *r, ac_err *err);
+
+/* Objects are referenced by id across stored files. The library indexes every file's table of contents (on the
+ * first miss) and reads single records, without opening the other files as packs. */
+#define AC_LIB_OPEN 4
+#define AC_LIB_RESOURCES 8
+typedef struct { uint32_t id, entry, at, size; } ac_ref;
+typedef struct ac_library {
+    const ac_forge *f;
+    ac_ref *refs; /* sorted by id */
+    uint32_t count, cap;
+    int built;
+    void (*progress)(uint32_t done, uint32_t total); /* while indexing; may be NULL */
+    struct { ac_pack pack; uint32_t entry, used; } open[AC_LIB_OPEN];
+    ac_resource res[AC_LIB_RESOURCES]; /* a result stays valid for the next AC_LIB_RESOURCES - 1 lookups */
+    uint32_t next, clock, found;
+} ac_library;
+
+void ac_library_init(ac_library *l, const ac_forge *f);
+void ac_library_close(ac_library *l);
+/* `p`'s own resource, else one from its library. Load it from *owner before the next lookups. */
+const ac_resource *ac_pack_resolve(ac_pack *p, uint32_t id, ac_pack **owner);
 
 /* Verify every chunk checksum and decode of one stored file. */
 ac_err ac_forge_verify_entry(const ac_forge *f, uint32_t entry);

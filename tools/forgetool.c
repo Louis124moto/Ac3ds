@@ -12,6 +12,8 @@ int main(int argc, char **argv) {
     ac_err e = ac_forge_open(&f, io);
     if (e) return fprintf(stderr, "%s: %s\n", argv[2], ac_strerror(e)), 1;
     unsigned bad = 0, scenes = 0, meshes_ok = 0, meshes_bad = 0, tex_ok = 0, tex_bad = 0;
+    static ac_library library;
+    ac_library_init(&library, &f);
     for (uint32_t i = 0; i < f.count; i++) {
         if (!strcmp(argv[1], "list"))
             printf("%6u %10u %s\n", i, f.entries[i].size, ac_forge_name(&f, i));
@@ -37,13 +39,14 @@ int main(int argc, char **argv) {
                 }
                 free(d);
             }
+            p.library = &library;
             if (!(e = ac_scene_load(&s, &p)) && s.count) {
                 printf("%s: %u drawable objects (%u entities, %u unsupported visuals)\n", ac_forge_name(&f, i), s.count, s.entities, s.unsupported);
                 scenes++;
             }
             if (!e) ac_scene_free(&s);
             ac_world w;
-            if (!(e = ac_world_load(&w, &p, NULL))) {
+            if (!(e = ac_world_load(&w, &p))) {
                 if (w.count) printf("  collision: %u triangles from %u rigid bodies (%u shapes not read)\n",
                                     w.count, w.bodies, w.failed_shapes);
                 ac_world_free(&w);
@@ -54,6 +57,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "scenes"))
         printf("scenes=%u static meshes ok=%u skipped=%u textures ok=%u skipped=%u\n", scenes, meshes_ok, meshes_bad, tex_ok, tex_bad);
     printf("%u entries, %u bad\n", f.count, bad);
+    ac_library_close(&library);
     ac_forge_close(&f);
     return bad != 0;
 }

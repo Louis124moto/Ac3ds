@@ -63,10 +63,14 @@ static void load_progress(uint32_t done, uint32_t total) {
     gfxFlushBuffers();
 }
 
-static void view_scene(const ac_forge *forge, int entry) {
-    ac_pack pack, shared;
+static void index_progress(uint32_t done, uint32_t total) {
+    printf("\x1b[6;1Hindexing archive %3lu%%", (unsigned long)(total ? 100ull * done / total : 100));
+    gfxFlushBuffers();
+}
+
+static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
+    ac_pack pack;
     ac_scene scene;
-    bool have_shared = false;
     consoleClear();
     printf("Loading %.40s\n\nreading resources...\n", ac_forge_name(forge, entry));
     gfxFlushBuffers();
@@ -74,6 +78,8 @@ static void view_scene(const ac_forge *forge, int entry) {
     ac_err e = ac_pack_open(&pack, forge, entry);
     if (e == AC_E_UNSUPPORTED) { message("Not a resource pack", "This entry holds no serialized objects."); return; }
     if (e) { message("Load failed", ac_strerror(e)); return; }
+    pack.library = library;
+    library->found = 0;
     if ((e = ac_scene_load(&scene, &pack))) {
         ac_pack_close(&pack);
         message("Load failed", ac_strerror(e));
@@ -83,11 +89,8 @@ static void view_scene(const ac_forge *forge, int entry) {
         message("Nothing to draw", "No entity with a static mesh in this entry.\nTry a *DataBlock entry.");
         goto out;
     }
-    /* shared shader textures live in "Game Fix" in the game's main archive */
-    int fix = ac_forge_find(forge, "Game Fix");
-    if (fix >= 0 && fix != entry) have_shared = !ac_pack_open(&shared, forge, fix);
     printf("%lu objects, uploading...\n", (unsigned long)scene.count);
-    if ((e = render_load(&pack, have_shared ? &shared : NULL, &scene, load_progress))) {
+    if ((e = render_load(&pack, &scene, load_progress))) {
         message("Upload failed", ac_strerror(e));
         goto out;
     }
@@ -97,7 +100,7 @@ static void view_scene(const ac_forge *forge, int entry) {
     ac_world world;
     ac_walker walker = {0};
     bool walking = false;
-    bool have_world = !ac_world_load(&world, &pack, have_shared ? &shared : NULL);
+    bool have_world = !ac_world_load(&world, &pack);
     consoleClear();
     int frame = 0;
     u64 last = osGetTime();
@@ -173,7 +176,8 @@ static void view_scene(const ac_forge *forge, int entry) {
             printf("triangles %7lu       \n", (unsigned long)s->triangles);
             printf("meshes    %5lu (%lu failed)   \n", (unsigned long)s->meshes, (unsigned long)s->mesh_failures);
             printf("textures  %5lu (%lu failed)   \n", (unsigned long)s->textures, (unsigned long)s->texture_failures);
-            printf("unsupported visuals %lu   \n\n", (unsigned long)scene.unsupported);
+            printf("unsupported visuals %lu   \n", (unsigned long)scene.unsupported);
+            printf("cross-entry reads %lu   \n\n", (unsigned long)library->found);
             printf("CPU %5.1f ms  GPU %5.1f ms    \n", C3D_GetProcessingTime(), C3D_GetDrawingTime());
             printf("linear free %5lu KiB    \n", (unsigned long)(linearSpaceFree() >> 10));
             printf("load time %llu ms    \n\n", load_ms);
@@ -198,7 +202,6 @@ out:
     render_unload();
     ac_scene_free(&scene);
     ac_pack_close(&pack);
-    if (have_shared) ac_pack_close(&shared);
 }
 
 /* Data validation on the console: every chunk of every stored file is checksummed and decoded. */
@@ -238,6 +241,9 @@ static void browse(const char *path) {
         return;
     }
     int *shown = malloc((forge.count ? forge.count : 1) * sizeof *shown);
+    static ac_library library; /* kept while the archive is open: indexing happens once */
+    ac_library_init(&library, &forge);
+    library.progress = index_progress;
     int sel = 0, n = 0;
     bool blocks_only = false, rebuild = true, dirty = true;
     while (shown) {
@@ -251,7 +257,7 @@ static void browse(const char *path) {
         }
         if (dirty) {
             consoleClear();
-            printf("%d/%d entries%s\nA: view  X: DataBlocks  Y: verify  B: back\n\n", n ? sel + 1 : 0, n,
+            printf("%d/%d entries%s\nA:view  X:DataBlocks  Y:verify  B:back\n\n", n ? sel + 1 : 0, n,
                    blocks_only ? " (DataBlocks)" : "");
             for (int i = sel - sel % ROWS; i < n && i < sel - sel % ROWS + ROWS; i++)
                 printf("%c %.37s\n", i == sel ? '>' : ' ', ac_forge_name(&forge, shown[i]));
@@ -263,9 +269,10 @@ static void browse(const char *path) {
         list_nav(k, &sel, n);
         if (k & KEY_X) blocks_only = !blocks_only, rebuild = true;
         if (k & KEY_Y) verify(&forge);
-        if ((k & KEY_A) && n) view_scene(&forge, shown[sel]);
+        if ((k & KEY_A) && n) view_scene(&forge, &library, shown[sel]);
     }
     free(shown);
+    ac_library_close(&library);
     ac_forge_close(&forge);
     fsio_close(&io);
 }

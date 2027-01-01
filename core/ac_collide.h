@@ -34,8 +34,8 @@ typedef struct {
 
 ac_err ac_world_add(ac_world *w, const float v[3][3]); /* degenerate triangles are dropped */
 ac_err ac_world_build(ac_world *w);                    /* call once after the last add */
-/* Triangles of every solid rigid body of the pack's entities (shapes may live in `shared`). Builds the grid. */
-ac_err ac_world_load(ac_world *w, ac_pack *p, ac_pack *shared);
+/* Triangles of every solid rigid body of the pack's entities. Builds the grid. */
+ac_err ac_world_load(ac_world *w, ac_pack *p);
 void ac_world_free(ac_world *w);
 /* Highest walkable surface under (x, y) with z in [bottom, top]. */
 int ac_world_ground(ac_world *w, float x, float y, float top, float bottom, float *z);

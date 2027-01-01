@@ -130,11 +130,12 @@ int main(int argc, char **argv) {
     int pillars = argc == 3 ? atoi(argv[2]) : 12;
     if (pillars < 1 || pillars > 4000) return fprintf(stderr, "pillars: 1..4000\n"), 2;
     if (lzo_init() != LZO_E_OK) return 1;
-    pack p = {0};
+    pack p = {0}, shared = {0};
     buf b = {0};
 #define RES(id, cls, name) do { resource(&p, id, cls, name, &b); b.n = 0; } while (0)
+#define SHARED(id, cls, name) do { resource(&shared, id, cls, name, &b); b.n = 0; } while (0)
     cube_mesh(&b, ID_MESH, 0); RES(ID_MESH, "Mesh", "SyntheticCube");
-    cube_mesh(&b, ID_SKINNED, 1); RES(ID_SKINNED, "Mesh", "SyntheticSkinnedCube");
+    cube_mesh(&b, ID_SKINNED, 1); SHARED(ID_SKINNED, "Mesh", "SyntheticSkinnedCube");
     u32(&b, ID_LOD); u32(&b, ac_crc32("LODSelector")); u32(&b, 0);
     for (int k = 0; k < 5; k++) {
         u32(&b, 0); u32(&b, ac_crc32("LODDescriptor")); u32(&b, k ? 0 : ID_MESH); f32(&b, k ? 0.0f : 500.0f); f32(&b, 0); u8(&b, 0);
@@ -143,8 +144,8 @@ int main(int argc, char **argv) {
     u32(&b, ID_MATERIAL); u32(&b, ac_crc32("Material")); u32(&b, 0); u32(&b, ID_SET); RES(ID_MATERIAL, "Material", "SyntheticMaterial");
     u32(&b, ID_SET); u32(&b, ac_crc32("TextureSet")); u32(&b, ID_SPEC); RES(ID_SET, "TextureSet", "SyntheticSet");
     u32(&b, ID_SPEC); u32(&b, ac_crc32("TextureMapSpec")); u32(&b, ID_TEXTURE); RES(ID_SPEC, "TextureMapSpec", "Synthetic_DiffuseMapSpec");
-    checker_texture(&b); RES(ID_TEXTURE, "TextureMap", "Synthetic_Diffuse");
-    box_shape(&b); RES(ID_SHAPE, "BoxShape", "SyntheticBox");
+    checker_texture(&b); SHARED(ID_TEXTURE, "TextureMap", "Synthetic_Diffuse");
+    box_shape(&b); SHARED(ID_SHAPE, "BoxShape", "SyntheticBox");
     entity(&b, ID_ENTITY, 0, 0, -1.5f, 12, 12, 0.5f, ID_MESH); RES(ID_ENTITY, "Entity", "Ground");
     for (int i = 0; i < pillars; i++) {
         char name[32];
@@ -156,23 +157,31 @@ int main(int argc, char **argv) {
         RES(ID_ENTITY + 1 + i, "Entity", name);
     }
 
-    buf out = {0}, toc = {0};
+    const pack *packs[2] = {&p, &shared};
+    static const char *const entry_name[2] = {"Synthetic_Test_Scene", "Synthetic_Shared"};
+    buf out = {0};
     put(&out, "scimitar\0", 9); u32(&out, 25); put(&out, NULL, 8); put(&out, NULL, 0x40 - out.n);
     size_t fdh = out.n; put(&out, NULL, 0x28);
     size_t block = out.n; put(&out, NULL, 0x30);
-    size_t index = out.n; put(&out, NULL, 16);
-    size_t names = out.n; put(&out, NULL, 0xBC);
-    size_t data = out.n; put(&out, NULL, 0x1B8);
-    u16(&toc, p.count); put(&toc, p.toc.d, p.toc.n);
-    container(&out, &toc);
-    container(&out, &p.data);
+    size_t index = out.n; put(&out, NULL, 2 * 16);
+    size_t names = out.n; put(&out, NULL, 2 * 0xBC);
     set64(out.d + 0x0D, fdh);
     set64(out.d + fdh + 0x20, block);
-    set32(out.d + block, 1); set64(out.d + block + 8, index); set64(out.d + block + 0x20, names);
-    set64(out.d + index, data); set32(out.d + index + 8, 1); set32(out.d + index + 12, (uint32_t)(out.n - data));
-    memcpy(out.d + names + 0x2C, "Synthetic_Test_Scene", 20);
+    set32(out.d + block, 2); set64(out.d + block + 8, index); set64(out.d + block + 0x20, names);
+    for (int i = 0; i < 2; i++) {
+        size_t data = out.n; put(&out, NULL, 0x1B8);
+        buf toc = {0};
+        u16(&toc, packs[i]->count); put(&toc, packs[i]->toc.d, packs[i]->toc.n);
+        container(&out, &toc);
+        container(&out, &packs[i]->data);
+        set64(out.d + index + 16 * i, data);
+        set32(out.d + index + 16 * i + 8, 1 + i);
+        set32(out.d + index + 16 * i + 12, (uint32_t)(out.n - data));
+        memcpy(out.d + names + 0xBC * i + 0x2C, entry_name[i], strlen(entry_name[i]));
+        free(toc.d);
+    }
     FILE *f = fopen(argv[1], "wb");
     if (!f || fwrite(out.d, 1, out.n, f) != out.n || fclose(f)) return perror(argv[1]), 1;
-    printf("%s: %zu bytes, %u resources\n", argv[1], out.n, p.count);
+    printf("%s: %zu bytes, %u resources\n", argv[1], out.n, p.count + shared.count);
     return 0;
 }
