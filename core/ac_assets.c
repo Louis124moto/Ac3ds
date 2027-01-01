@@ -7,38 +7,126 @@
 ac_err ac_mesh_parse(const uint8_t *d, size_t n, ac_mesh *m) {
     memset(m, 0, sizeof *m);
     if (n < 34 || ac_rd32(d + 4) != ac_crc32("Mesh")) return AC_E_FORMAT;
-    uint32_t cat = ac_rd32(d + 8);
-    /* skinned meshes and inline sub-objects are not handled yet */
-    if ((cat != 0 && cat != 4) || ac_rd32(d + 12) || ac_rd32(d + 16)) return AC_E_UNSUPPORTED;
-    if (d[20] != 0 || ac_rd32(d + 26) != ac_crc32("CompiledMesh")) return AC_E_UNSUPPORTED;
-    size_t size = ac_rd32(d + 30);
-    if (size < 36 || size > n - 34) return AC_E_FORMAT;
-    const uint8_t *blob = d + 34;
-    if (ac_rd32(blob) != 22 || ac_rd32(blob + 4) != AC_VERTEX_STRIDE) return AC_E_UNSUPPORTED;
+    /* static meshes keep CompiledMesh at a fixed offset; skinned ones carry bones and sub-objects first */
+    uint32_t compiled = ac_crc32("CompiledMesh");
+    size_t cm = 26;
+    if (ac_rd32(d + cm) != compiled) {
+        for (cm = 20; cm + 8 <= n && ac_rd32(d + cm) != compiled; cm++) {}
+        if (cm + 8 > n) return AC_E_UNSUPPORTED;
+    }
+    size_t size = ac_rd32(d + cm + 4);
+    if (size < 36 || size > n - cm - 8) return AC_E_FORMAT;
+    const uint8_t *blob = d + cm + 8;
+    uint32_t stride = ac_rd32(blob + 4);
+    if (ac_rd32(blob) != 22 || (stride != AC_VERTEX_STRIDE && stride != AC_SKINNED_STRIDE)) return AC_E_UNSUPPORTED;
     size_t vb = ac_rd32(blob + 8), ib = ac_rd32(blob + 12);
     uint32_t count = ac_rd32(blob + 24);
-    if (vb % AC_VERTEX_STRIDE || ib % 6 || count > 256 || ac_rd32(blob + 28) > count) return AC_E_FORMAT;
+    if (!count || vb % stride || ib % 2) return AC_E_FORMAT;
     if (count > AC_MAX_SECTIONS) return AC_E_UNSUPPORTED;
     if (vb > size - 36 || ib > size - 36 - vb || 20u * count > size - 36 - vb - ib) return AC_E_FORMAT;
     m->vertices = blob + 36;
     m->indices = blob + 36 + vb;
-    m->nverts = (uint32_t)(vb / AC_VERTEX_STRIDE);
-    m->nindices = (uint32_t)(ib / 2);
-    /* meshes with more than 65535 vertices use 32-bit indices, which PICA200 cannot draw */
-    if (m->nverts > 0xFFFF) return AC_E_UNSUPPORTED;
-    for (uint32_t i = 0; i < m->nindices; i++)
-        if (ac_rd16(m->indices + 2 * i) >= m->nverts) return AC_E_FORMAT;
+    m->stride = stride;
+    m->nverts = (uint32_t)(vb / stride);
     const uint8_t *tables = blob + 36 + vb + ib;
-    size_t tail = 34 + size;
+    /* the draw records' triangle counts fix the index width */
+    uint64_t tris_total = 0;
+    for (uint32_t k = 0; k < count; k++) tris_total += ac_rd32(tables + 20 * k + 16);
+    m->index_size = m->nverts > AC_MAX_BATCH_VERTS && tris_total && ib == tris_total * 12 ? 4 : 2;
+    m->nindices = (uint32_t)(ib / m->index_size);
+    for (uint32_t i = 0; i < m->nindices; i++) {
+        uint32_t v = m->index_size == 4 ? ac_rd32(m->indices + 4 * i) : ac_rd16(m->indices + 2 * i);
+        if (v >= m->nverts) return AC_E_FORMAT;
+    }
+    size_t tail = cm + 8 + size;
     if (tail + 12 + 4u * count > n || ac_rd32(d + tail + 8) != count) return AC_E_FORMAT;
     for (uint32_t k = 0; k < count; k++) {
         const uint8_t *t = tables + 20 * k;
         if (ac_rd32(t) != 4) return AC_E_UNSUPPORTED; /* triangle list */
         uint32_t first = ac_rd32(t + 12), tris = ac_rd32(t + 16);
         if (first > m->nindices || tris > (m->nindices - first) / 3) return AC_E_FORMAT;
-        m->sections[k] = (ac_section){first, tris, ac_rd32(d + tail + 12 + 4 * k)};
+        m->sections[k] = (ac_section){first, tris, ac_rd32(d + tail + 12 + 4 * k), 0};
     }
     m->nsections = count;
+    return AC_OK;
+}
+
+void ac_draw_mesh_free(ac_draw_mesh *d) {
+    free(d->vertices);
+    free(d->indices);
+    free(d->sections);
+    memset(d, 0, sizeof *d);
+}
+
+static void copy_vertex(const ac_mesh *m, uint8_t *dst, uint32_t src) {
+    memcpy(dst, m->vertices + (size_t)src * m->stride, m->stride);
+    if (m->stride == AC_SKINNED_STRIDE) dst[6] = AC_SKINNED_SCALE_W, dst[7] = 0;
+}
+
+ac_err ac_mesh_batch(const ac_mesh *m, uint32_t max_verts, ac_draw_mesh *out) {
+    memset(out, 0, sizeof *out);
+    if (max_verts < 3 || max_verts > AC_MAX_BATCH_VERTS) return AC_E_UNSUPPORTED;
+    int split = m->nverts > max_verts;
+    uint64_t corners = 0;
+    for (uint32_t k = 0; k < m->nsections; k++) corners += 3ull * m->sections[k].tris;
+    /* sections are copied out of the index buffer, so the result holds exactly their triangles */
+    if (corners > 3u << 20) return AC_E_UNSUPPORTED;
+    size_t max_vertices = split ? (size_t)corners : m->nverts;
+    size_t max_sections = m->nsections + (size_t)(corners / (max_verts - 2)) + 1;
+    out->stride = m->stride;
+    out->vertices = malloc(max_vertices ? max_vertices * m->stride : 1);
+    out->indices = malloc(corners ? (size_t)corners * sizeof *out->indices : 1);
+    out->sections = malloc(max_sections * sizeof *out->sections);
+    /* old vertex -> new index inside the current batch, valid when stamp matches */
+    uint32_t *map = split ? malloc((size_t)m->nverts * sizeof *map) : NULL;
+    uint32_t *stamp = split ? calloc(m->nverts, sizeof *stamp) : NULL;
+    if (!out->vertices || !out->indices || !out->sections || (split && (!map || !stamp))) {
+        free(map);
+        free(stamp);
+        ac_draw_mesh_free(out);
+        return AC_E_NOMEM;
+    }
+    if (!split) {
+        for (uint32_t i = 0; i < m->nverts; i++) copy_vertex(m, out->vertices + (size_t)i * m->stride, i);
+        out->nverts = m->nverts;
+    }
+    uint32_t base = 0, batch = 1; /* `batch` is the stamp value */
+    for (uint32_t k = 0; k < m->nsections; k++) {
+        const ac_section *s = &m->sections[k];
+        ac_section cur = {out->nindices, 0, s->material, split ? base : 0};
+        for (uint32_t t = 0; t < s->tris; t++) {
+            uint32_t v[3];
+            for (int c = 0; c < 3; c++) {
+                uint32_t i = s->first + 3 * t + (uint32_t)c;
+                v[c] = m->index_size == 4 ? ac_rd32(m->indices + 4 * (size_t)i) : ac_rd16(m->indices + 2 * (size_t)i);
+            }
+            if (split) {
+                uint32_t fresh = 0;
+                for (int c = 0; c < 3; c++) fresh += stamp[v[c]] != batch;
+                if (out->nverts - base + fresh > max_verts) {
+                    if (cur.tris) out->sections[out->nsections++] = cur;
+                    base = out->nverts;
+                    batch++;
+                    cur = (ac_section){out->nindices, 0, s->material, base};
+                }
+                for (int c = 0; c < 3; c++) {
+                    if (stamp[v[c]] != batch) {
+                        stamp[v[c]] = batch;
+                        map[v[c]] = out->nverts - base;
+                        copy_vertex(m, out->vertices + (size_t)out->nverts * m->stride, v[c]);
+                        out->nverts++;
+                    }
+                    out->indices[out->nindices++] = (uint16_t)map[v[c]];
+                }
+            } else {
+                for (int c = 0; c < 3; c++) out->indices[out->nindices++] = (uint16_t)v[c];
+            }
+            cur.tris++;
+        }
+        if (cur.tris) out->sections[out->nsections++] = cur;
+    }
+    free(map);
+    free(stamp);
     return AC_OK;
 }
 

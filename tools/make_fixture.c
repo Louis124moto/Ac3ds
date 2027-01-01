@@ -58,9 +58,9 @@ static void resource(pack *p, uint32_t id, const char *cls, const char *name, co
     p->count++;
 }
 
-enum { ID_MESH = 100, ID_LOD, ID_MATERIAL, ID_SET, ID_SPEC, ID_TEXTURE, ID_SHAPE, ID_ENTITY = 1000 };
+enum { ID_MESH = 100, ID_LOD, ID_MATERIAL, ID_SET, ID_SPEC, ID_TEXTURE, ID_SHAPE, ID_SKINNED, ID_ENTITY = 1000 };
 
-static void cube_mesh(buf *m) {
+static void cube_mesh(buf *m, uint32_t id, int skinned) {
     static const int face[6][3][3] = { /* normal, u axis, v axis */
         {{1,0,0},{0,1,0},{0,0,1}}, {{-1,0,0},{0,-1,0},{0,0,1}}, {{0,1,0},{-1,0,0},{0,0,1}},
         {{0,-1,0},{1,0,0},{0,0,1}}, {{0,0,1},{1,0,0},{0,1,0}}, {{0,0,-1},{1,0,0},{0,-1,0}}};
@@ -68,24 +68,26 @@ static void cube_mesh(buf *m) {
     for (int f = 0; f < 6; f++) {
         for (int c = 0; c < 4; c++) {
             int su = (c == 1 || c == 2) ? 1 : -1, sv = c >= 2 ? 1 : -1;
-            /* position = q * |w| * 3.81481368e-6 ; with w=8192 and q=32 the half extent is 1 m */
-            for (int k = 0; k < 3; k++) u16(&vb, (unsigned)(uint16_t)(int16_t)(32 * (face[f][0][k] + su * face[f][1][k] + sv * face[f][2][k])));
-            u16(&vb, 8192);
+            /* position = q * |w| * 3.81481368e-6 ; with w=8192 and q=32 the half extent is 1 m.
+             * Skinned: position = q / 2048 and the fourth value is not a scale. */
+            for (int k = 0; k < 3; k++) u16(&vb, (unsigned)(uint16_t)(int16_t)((skinned ? 2048 : 32) * (face[f][0][k] + su * face[f][1][k] + sv * face[f][2][k])));
+            u16(&vb, skinned ? 0 : 8192);
             for (int k = 0; k < 3; k++) u8(&vb, (unsigned)((face[f][0][k] + 1) * 127));
             u8(&vb, 0);
             u32(&vb, 0x7FFF7F7F); u32(&vb, 0xFFFFFFFF);
             u16(&vb, su > 0 ? 2048 : 0); u16(&vb, sv > 0 ? 0 : 2048);
+            if (skinned) put(&vb, NULL, 8); /* bone indices and weights */
         }
         const int tri[6] = {0, 1, 2, 0, 2, 3};
         for (int k = 0; k < 6; k++) u16(&ib, (unsigned)(4 * f + tri[k]));
     }
     buf blob = {0};
-    u32(&blob, 22); u32(&blob, 24); u32(&blob, (uint32_t)vb.n); u32(&blob, (uint32_t)ib.n);
+    u32(&blob, 22); u32(&blob, skinned ? 32 : 24); u32(&blob, (uint32_t)vb.n); u32(&blob, (uint32_t)ib.n);
     u32(&blob, 0); u32(&blob, 0); u32(&blob, 1); u32(&blob, 1); u32(&blob, 0);
     put(&blob, vb.d, vb.n); put(&blob, ib.d, ib.n);
     u32(&blob, 4); u32(&blob, 0); u32(&blob, 24); u32(&blob, 0); u32(&blob, 12);
-    u32(m, ID_MESH); u32(m, ac_crc32("Mesh")); u32(m, 0); u32(m, 0); u32(m, 0); u8(m, 0);
-    put(m, NULL, 5);
+    u32(m, id); u32(m, ac_crc32("Mesh")); u32(m, 0); u32(m, 0); u32(m, skinned ? 1 : 0); u8(m, 0);
+    put(m, NULL, skinned ? 23 : 5); /* skinned meshes keep bones before the compiled data */
     u32(m, ac_crc32("CompiledMesh")); u32(m, (uint32_t)blob.n); put(m, blob.d, blob.n);
     u32(m, 0); u32(m, 0); u32(m, 1); u32(m, ID_MATERIAL);
     free(vb.d); free(ib.d); free(blob.d);
@@ -131,7 +133,8 @@ int main(int argc, char **argv) {
     pack p = {0};
     buf b = {0};
 #define RES(id, cls, name) do { resource(&p, id, cls, name, &b); b.n = 0; } while (0)
-    cube_mesh(&b); RES(ID_MESH, "Mesh", "SyntheticCube");
+    cube_mesh(&b, ID_MESH, 0); RES(ID_MESH, "Mesh", "SyntheticCube");
+    cube_mesh(&b, ID_SKINNED, 1); RES(ID_SKINNED, "Mesh", "SyntheticSkinnedCube");
     u32(&b, ID_LOD); u32(&b, ac_crc32("LODSelector")); u32(&b, 0);
     for (int k = 0; k < 5; k++) {
         u32(&b, 0); u32(&b, ac_crc32("LODDescriptor")); u32(&b, k ? 0 : ID_MESH); f32(&b, k ? 0.0f : 500.0f); f32(&b, 0); u8(&b, 0);
@@ -149,7 +152,7 @@ int main(int argc, char **argv) {
         snprintf(name, sizeof name, "Pillar_%02d", i);
         /* rings of twelve, 3 m apart */
         float ring = 8 + 3 * (float)(i / 12);
-        entity(&b, ID_ENTITY + 1 + i, ring * cosf(a), ring * sinf(a), h - 1, 0.7f, 0.7f, h, i & 1 ? ID_LOD : ID_MESH);
+        entity(&b, ID_ENTITY + 1 + i, ring * cosf(a), ring * sinf(a), h - 1, 0.7f, 0.7f, h, i == 2 ? ID_SKINNED : i & 1 ? ID_LOD : ID_MESH);
         RES(ID_ENTITY + 1 + i, "Entity", name);
     }
 

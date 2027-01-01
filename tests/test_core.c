@@ -211,6 +211,36 @@ static void test_shapes(void) {
     check_shape(&mesh, 1, 1, 3);
 }
 
+/* a mesh with more vertices than u16 can address, as the merged distant meshes are */
+static void test_wide_mesh(void) {
+    const uint32_t nv = 70002, tris = nv / 3, ib = tris * 12, vb = nv * 24;
+    const uint32_t size = 36 + vb + ib + 20, n = 34 + size + 16;
+    uint8_t *d = calloc(1, n);
+#define P32(off, v) do { uint32_t x_ = (v); size_t at_ = (off); for (int b_ = 0; b_ < 4; b_++) d[at_ + b_] = (uint8_t)(x_ >> (8 * b_)); } while (0)
+    P32(4, ac_crc32("Mesh"));
+    P32(26, ac_crc32("CompiledMesh"));
+    P32(30, size);
+    uint32_t blob = 34;
+    P32(blob, 22); P32(blob + 4, 24); P32(blob + 8, vb); P32(blob + 12, ib); P32(blob + 24, 1);
+    for (uint32_t i = 0; i < nv; i++) P32(blob + 36 + 24 * i, i); /* tag each vertex */
+    for (uint32_t i = 0; i < nv; i++) P32(blob + 36 + vb + 4 * i, nv - 1 - i);
+    uint32_t table = blob + 36 + vb + ib;
+    P32(table, 4); P32(table + 16, tris);
+    P32(34 + size + 8, 1); P32(34 + size + 12, 7);
+    ac_mesh m;
+    CHECK(ac_mesh_parse(d, n, &m) == AC_OK && m.index_size == 4 && m.nindices == nv);
+    ac_draw_mesh draw;
+    CHECK(ac_mesh_batch(&m, AC_MAX_BATCH_VERTS, &draw) == AC_OK && draw.nsections == 2 && draw.nindices == nv);
+    for (uint32_t k = 0; k < draw.nsections; k++)
+        for (uint32_t i = draw.sections[k].first; i < draw.sections[k].first + 3 * draw.sections[k].tris; i++) {
+            uint32_t v = draw.sections[k].base + draw.indices[i];
+            CHECK(draw.sections[k].material == 7 && ac_rd32(draw.vertices + 24 * v) == nv - 1 - i);
+        }
+    ac_draw_mesh_free(&draw);
+#undef P32
+    free(d);
+}
+
 static void test_fixture(const char *path) {
     ac_io io;
     ac_forge f;
@@ -224,14 +254,14 @@ static void test_fixture(const char *path) {
     CHECK(idx == 0 && ac_forge_find(&f, "nope") < 0);
     CHECK(ac_forge_verify_entry(&f, 0) == AC_OK);
     CHECK(ac_pack_open(&p, &f, 0) == AC_OK);
-    CHECK(p.count == 20);
+    CHECK(p.count == 21);
 
     const ac_resource *r = ac_pack_by_id(&p, 100);
     CHECK(r && r->class_hash == ac_crc32("Mesh") && !strcmp(r->name, "SyntheticCube"));
     uint8_t *d = ac_pack_load(&p, r, &e);
     ac_mesh m;
     CHECK(d && ac_mesh_parse(d, r->payload_size, &m) == AC_OK);
-    CHECK(m.nverts == 24 && m.nindices == 36 && m.nsections == 1 && m.sections[0].tris == 12);
+    CHECK(m.nverts == 24 && m.nindices == 36 && m.nsections == 1 && m.sections[0].tris == 12 && m.stride == 24);
     for (size_t n = 0; n < r->payload_size; n++) { /* every truncation is rejected */
         uint8_t *cut = malloc(n ? n : 1);
         memcpy(cut, d, n);
@@ -245,6 +275,35 @@ static void test_fixture(const char *path) {
         if (ac_mesh_parse(bad, r->payload_size, &m) == AC_OK)
             for (uint32_t i = 0; i < m.nindices; i++) CHECK(ac_rd16(m.indices + 2 * i) < m.nverts);
         free(bad);
+    }
+    free(d);
+    r = ac_pack_by_id(&p, 107);
+    CHECK(r != NULL);
+    d = ac_pack_load(&p, r, &e);
+    CHECK(d && ac_mesh_parse(d, r->payload_size, &m) == AC_OK && m.stride == 32 && m.nverts == 24 && m.index_size == 2);
+    ac_draw_mesh draw;
+    CHECK(ac_mesh_batch(&m, AC_MAX_BATCH_VERTS, &draw) == AC_OK);
+    CHECK(draw.stride == 32 && draw.nverts == 24 && draw.nindices == 36 && draw.nsections == 1);
+    CHECK(ac_rd16(draw.vertices + 6) == AC_SKINNED_SCALE_W);
+    /* same cube size as the static one: |x| * w * 3.81481368e-6 = 1 m */
+    CHECK(fabsf(fabsf((float)(int16_t)ac_rd16(draw.vertices)) * 128 * 3.81481368e-6f - 1) < 1e-3f);
+    ac_draw_mesh_free(&draw);
+    /* cutting into small batches keeps every triangle's corners */
+    for (uint32_t limit = 3; limit <= 24; limit += 7) {
+        CHECK(ac_mesh_batch(&m, limit, &draw) == AC_OK && draw.nindices == 36);
+        uint32_t tris = 0;
+        for (uint32_t k = 0; k < draw.nsections; k++) {
+            const ac_section *q = &draw.sections[k];
+            CHECK(q->first == 3 * tris);
+            for (uint32_t i = q->first; i < q->first + 3 * q->tris; i++) {
+                uint32_t v = q->base + draw.indices[i], src = ac_rd16(m.indices + 2 * i);
+                CHECK(draw.indices[i] < limit && v < draw.nverts);
+                CHECK(!memcmp(draw.vertices + v * 32, m.vertices + src * 32, 6));
+            }
+            tris += q->tris;
+        }
+        CHECK(tris == 12);
+        ac_draw_mesh_free(&draw);
     }
     free(d);
 
@@ -317,6 +376,7 @@ int main(int argc, char **argv) {
 #endif
     test_walker();
     test_shapes();
+    test_wide_mesh();
     test_fixture(argc > 1 ? argv[1] : "build/fixture.forge");
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;

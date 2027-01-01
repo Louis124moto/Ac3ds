@@ -24,9 +24,9 @@ typedef struct {
 typedef struct {
     uint32_t id;
     void *vertices, *indices;
-    uint32_t nsections;
-    ac_section sections[AC_MAX_SECTIONS];
-    int texture[AC_MAX_SECTIONS]; /* index into textures, -1 = none */
+    uint32_t stride, nsections;
+    ac_section *sections;
+    int *texture; /* per section: index into textures, -1 = none */
     float radius;                 /* around the mesh origin */
 } gpu_mesh;
 
@@ -63,6 +63,8 @@ void render_unload(void) {
     for (uint32_t i = 0; i < nmeshes; i++) {
         linearFree(meshes[i].vertices);
         linearFree(meshes[i].indices);
+        free(meshes[i].sections);
+        free(meshes[i].texture);
     }
     for (uint32_t i = 0; i < ntextures; i++) {
         if (textures[i]->ok) C3D_TexDelete(&textures[i]->tex);
@@ -143,17 +145,53 @@ static gpu_mesh *find_mesh(uint32_t id) {
     return NULL;
 }
 
-static float mesh_radius(const ac_mesh *m) {
+static float mesh_radius(const ac_draw_mesh *m) {
     float r2 = 0;
     for (uint32_t i = 0; i < m->nverts; i++) {
-        const int16_t *v = (const int16_t *)(const void *)(m->vertices + i * AC_VERTEX_STRIDE);
         int16_t q[4];
-        memcpy(q, v, sizeof q);
+        memcpy(q, m->vertices + (size_t)i * m->stride, sizeof q);
         float s = fabsf((float)q[3]) * 3.81481368e-6f;
         float d = s * s * ((float)q[0] * q[0] + (float)q[1] * q[1] + (float)q[2] * q[2]);
         if (d > r2) r2 = d;
     }
     return sqrtf(r2);
+}
+
+/* Moves a batched mesh into GPU memory; takes the section table over. */
+static bool upload_mesh(ac_pack *p, ac_pack *shared, uint32_t id, ac_draw_mesh *m) {
+    size_t vb = (size_t)m->nverts * m->stride, ib = (size_t)m->nindices * 2;
+    if (nmeshes == cap_meshes) {
+        uint32_t cap = cap_meshes ? cap_meshes * 2 : 64;
+        gpu_mesh *n = realloc(meshes, cap * sizeof *n);
+        if (!n) return false;
+        meshes = n, cap_meshes = cap;
+    }
+    if (linearSpaceFree() <= LINEAR_RESERVE + vb + ib) return false;
+    gpu_mesh *g = &meshes[nmeshes];
+    memset(g, 0, sizeof *g);
+    g->id = id;
+    g->stride = m->stride;
+    g->vertices = linearAlloc(vb);
+    g->indices = linearAlloc(ib);
+    g->texture = malloc(m->nsections * sizeof *g->texture);
+    if (!g->vertices || !g->indices || !g->texture) {
+        linearFree(g->vertices);
+        linearFree(g->indices);
+        free(g->texture);
+        return false;
+    }
+    memcpy(g->vertices, m->vertices, vb);
+    memcpy(g->indices, m->indices, ib);
+    GSPGPU_FlushDataCache(g->vertices, vb);
+    GSPGPU_FlushDataCache(g->indices, ib);
+    g->radius = mesh_radius(m);
+    g->nsections = m->nsections;
+    g->sections = m->sections;
+    m->sections = NULL;
+    for (uint32_t k = 0; k < g->nsections; k++) g->texture[k] = texture_for(p, shared, g->sections[k].material);
+    nmeshes++;
+    stats.meshes++;
+    return true;
 }
 
 /* Returns false when the mesh cannot be drawn (unsupported or out of memory). */
@@ -162,36 +200,14 @@ static bool load_mesh(ac_pack *p, ac_pack *shared, uint32_t id) {
     if (!r || r->class_hash != ac_crc32("Mesh")) return false;
     uint8_t *d = ac_pack_load(p, r, NULL);
     ac_mesh m;
+    ac_draw_mesh draw;
     bool ok = false;
-    if (d && !ac_mesh_parse(d, r->payload_size, &m) && m.nverts && m.nindices) {
-        size_t vb = (size_t)m.nverts * AC_VERTEX_STRIDE, ib = (size_t)m.nindices * 2;
-        if (nmeshes == cap_meshes) {
-            uint32_t cap = cap_meshes ? cap_meshes * 2 : 64;
-            gpu_mesh *n = realloc(meshes, cap * sizeof *n);
-            if (n) meshes = n, cap_meshes = cap;
-        }
-        if (nmeshes < cap_meshes && linearSpaceFree() > LINEAR_RESERVE + vb + ib) {
-            gpu_mesh *g = &meshes[nmeshes];
-            g->id = id;
-            g->vertices = linearAlloc(vb);
-            g->indices = linearAlloc(ib);
-            if (g->vertices && g->indices) {
-                memcpy(g->vertices, m.vertices, vb);
-                memcpy(g->indices, m.indices, ib);
-                GSPGPU_FlushDataCache(g->vertices, vb);
-                GSPGPU_FlushDataCache(g->indices, ib);
-                g->nsections = m.nsections;
-                memcpy(g->sections, m.sections, m.nsections * sizeof *m.sections);
-                g->radius = mesh_radius(&m);
-                for (uint32_t k = 0; k < m.nsections; k++) g->texture[k] = texture_for(p, shared, m.sections[k].material);
-                nmeshes++;
-                stats.meshes++;
-                ok = true;
-            } else {
-                linearFree(g->vertices);
-                linearFree(g->indices);
-            }
-        }
+    if (d && !ac_mesh_parse(d, r->payload_size, &m) && m.nverts && m.nindices &&
+        !ac_mesh_batch(&m, AC_MAX_BATCH_VERTS, &draw)) {
+        free(d);
+        d = NULL;
+        if (draw.nindices) ok = upload_mesh(p, shared, id, &draw);
+        ac_draw_mesh_free(&draw);
     }
     free(d);
     return ok;
@@ -297,12 +313,12 @@ void render_frame(const camera *cam) {
         for (int row = 0; row < 3; row++) set_row(&model.r[row], o->m[row], o->m[4 + row], o->m[8 + row], o->m[12 + row]);
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, u_model, &model);
 
-        C3D_BufInfo *buf = C3D_GetBufInfo();
-        BufInfo_Init(buf);
-        /* position, normal, 8 bytes skipped (tangent, color), uv */
-        BufInfo_Add(buf, g->vertices, AC_VERTEX_STRIDE, 4, 0x2D10);
         for (uint32_t k = 0; k < g->nsections && draws < MAX_DRAWS; k++) {
             if (!g->sections[k].tris) continue;
+            C3D_BufInfo *buf = C3D_GetBufInfo();
+            BufInfo_Init(buf);
+            /* position, normal, 8 bytes skipped (tangent, color), uv; skinned vertices end with 8 more */
+            BufInfo_Add(buf, (const u8 *)g->vertices + (size_t)g->sections[k].base * g->stride, g->stride, 4, 0x2D10);
             gpu_texture *t = g->texture[k] >= 0 ? textures[g->texture[k]] : NULL;
             C3D_Tex *tex = t ? &t->tex : &white;
             if (tex != bound) {

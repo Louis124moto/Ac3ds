@@ -15,6 +15,7 @@ R+ZR to sprint.
 |---|---|---|
 | `.forge` v25 index, chunked LZO1X containers, checksums | `core/ac_forge.c`, `core/ac_util.c` | synthetic archive; LZO1X against liblzo2 |
 | Static mesh, TextureMap (BC1/BC3 → RGB565/RGBA4), material chain, entity placement, LOD | `core/ac_assets.c` | synthetic archive only |
+| Skinned meshes (drawn in bind pose) and meshes over 65535 vertices (cut into u16 batches) | `core/ac_assets.c` | synthetic archive and units; emulator |
 | Collision shapes (mesh, box, hull, capsule, list), grid, walking character | `core/ac_collide.c` | unit worlds and synthetic archive; emulator walk |
 | Browser, verification, viewer | `3ds/source/` | Azahar emulator (software renderer) |
 

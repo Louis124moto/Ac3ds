@@ -5,20 +5,37 @@
 #include "ac_forge.h"
 
 #define AC_VERTEX_STRIDE 24
-#define AC_MAX_SECTIONS 64
+#define AC_SKINNED_STRIDE 32
+/* position s16 xyzw, normal u8x4 at 8, uv s16x2 at 20 in both layouts */
+#define AC_SKINNED_SCALE_W 128 /* skinned positions are s16 / 2048 m: 128 * 3.81481368e-6 */
+#define AC_MAX_SECTIONS 256
+#define AC_MAX_BATCH_VERTS 0xFFFFu
 
 typedef struct {
-    uint32_t first, tris, material;
+    uint32_t first, tris, material, base; /* indices are relative to vertex `base` */
 } ac_section;
 
-/* Views into the payload: vertices and indices are already in a layout PICA200 can fetch. */
+/* Views into the payload. */
 typedef struct {
-    const uint8_t *vertices, *indices; /* 24-byte vertices, little-endian u16 indices */
+    const uint8_t *vertices, *indices; /* little-endian */
+    uint32_t stride;                   /* AC_VERTEX_STRIDE or AC_SKINNED_STRIDE (drawn in bind pose) */
+    uint32_t index_size;               /* 2, or 4 when there are more vertices than u16 can address */
     uint32_t nverts, nindices, nsections;
     ac_section sections[AC_MAX_SECTIONS];
 } ac_mesh;
 
 ac_err ac_mesh_parse(const uint8_t *d, size_t n, ac_mesh *m);
+
+/* A mesh as the GPU draws it: u16 indices, patched position scale. Meshes with more than 65535 vertices are
+ * cut into several sections, each with its own vertex range. Buffers are malloc'd. */
+typedef struct {
+    uint8_t *vertices;
+    uint16_t *indices;
+    uint32_t stride, nverts, nindices, nsections;
+    ac_section *sections;
+} ac_draw_mesh;
+ac_err ac_mesh_batch(const ac_mesh *m, uint32_t max_verts, ac_draw_mesh *out);
+void ac_draw_mesh_free(ac_draw_mesh *d);
 
 typedef struct {
     uint32_t width, height, mips;
