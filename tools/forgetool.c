@@ -1,8 +1,14 @@
 /* Host inspector for a user's own .forge archives, built on the same core as the console app. */
 #define _FILE_OFFSET_BITS 64
+#include "../core/ac_log.h"
 #include "stdio_io.h"
 #include "../core/ac_collide.h"
 #include <stdlib.h>
+
+static void print_note(void *ctx, const char *text, uint32_t count) {
+    (void)ctx;
+    printf("  %u x %s\n", (unsigned)count, text);
+}
 
 int main(int argc, char **argv) {
     ac_io io;
@@ -57,6 +63,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "scenes"))
         printf("scenes=%u static meshes ok=%u skipped=%u textures ok=%u skipped=%u\n", scenes, meshes_ok, meshes_bad, tex_ok, tex_bad);
     printf("%u entries, %u bad\n", f.count, bad);
+    uint32_t dropped = ac_note_each(print_note, NULL);
+    if (dropped) printf("(+%u other messages)\n", (unsigned)dropped);
     ac_library_close(&library);
     ac_forge_close(&f);
     return bad != 0;

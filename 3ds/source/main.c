@@ -1,17 +1,22 @@
 /* Ac3ds: on-console browser and viewer for the user's own Assassin's Creed `.forge` archives. */
+#include "ac_log.h"
 #include "ac_collide.h"
 #include "fsio.h"
 #include "render.h"
 #include <citro3d.h>
 #include <dirent.h>
+#include <malloc.h>
+#include <stdarg.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #define DATA_DIR "sdmc:/3ds/ac3ds"
 #define DEMO_PATH "romfs:/demo.forge"
+#define REPORT_PATH DATA_DIR "/report.txt"
 #define ROWS 24
 #define MAX_FILES 64
 
@@ -68,6 +73,30 @@ static void index_progress(uint32_t done, uint32_t total) {
     gfxFlushBuffers();
 }
 
+/* A text file the user can send back. Closed after every write, so it survives a crash. */
+static void report(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void report(const char *fmt, ...) {
+    FILE *f = fopen(REPORT_PATH, "a");
+    if (!f) return;
+    va_list a;
+    va_start(a, fmt);
+    vfprintf(f, fmt, a);
+    va_end(a);
+    fclose(f);
+}
+
+static void report_note(void *ctx, const char *text, uint32_t count) {
+    fprintf((FILE *)ctx, "  %lu x %s\n", (unsigned long)count, text);
+}
+
+static void report_notes(void) {
+    FILE *f = fopen(REPORT_PATH, "a");
+    if (!f) return;
+    uint32_t dropped = ac_note_each(report_note, f);
+    if (dropped) fprintf(f, "  (+%lu other messages)\n", (unsigned long)dropped);
+    fclose(f);
+}
+
 static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
     ac_pack pack;
     ac_scene scene;
@@ -75,22 +104,31 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
     printf("Loading %.40s\n\nreading resources...\n", ac_forge_name(forge, entry));
     gfxFlushBuffers();
     u64 t0 = osGetTime();
+    ac_note_reset();
+    report("\nentry %s (%lu bytes)\n", ac_forge_name(forge, entry), (unsigned long)forge->entries[entry].size);
     ac_err e = ac_pack_open(&pack, forge, entry);
+    if (e) report("  open: %s\n", ac_strerror(e));
     if (e == AC_E_UNSUPPORTED) { message("Not a resource pack", "This entry holds no serialized objects."); return; }
     if (e) { message("Load failed", ac_strerror(e)); return; }
     pack.library = library;
     library->found = 0;
     if ((e = ac_scene_load(&scene, &pack))) {
         ac_pack_close(&pack);
+        report("  scene: %s\n", ac_strerror(e));
         message("Load failed", ac_strerror(e));
         return;
     }
+    report("  resources %lu, entities %lu, drawable %lu, unsupported %lu\n", (unsigned long)pack.count,
+           (unsigned long)scene.entities, (unsigned long)scene.count, (unsigned long)scene.unsupported);
     if (!scene.count) {
+        report_notes();
         message("Nothing to draw", "No entity with a static mesh in this entry.\nTry a *DataBlock entry.");
         goto out;
     }
     printf("%lu objects, uploading...\n", (unsigned long)scene.count);
     if ((e = render_load(&pack, &scene, load_progress))) {
+        report("  upload: %s\n", ac_strerror(e));
+        report_notes();
         message("Upload failed", ac_strerror(e));
         goto out;
     }
@@ -100,7 +138,21 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
     ac_world world;
     ac_walker walker = {0};
     bool walking = false;
-    bool have_world = !ac_world_load(&world, &pack);
+    ac_err world_error = ac_world_load(&world, &pack);
+    bool have_world = !world_error;
+    const render_stats *loaded = render_get_stats();
+    report("  meshes %lu (%lu failed), textures %lu (%lu failed)\n", (unsigned long)loaded->meshes,
+           (unsigned long)loaded->mesh_failures, (unsigned long)loaded->textures, (unsigned long)loaded->texture_failures);
+    if (have_world)
+        report("  collision %lu triangles, %lu shapes missed\n", (unsigned long)world.count,
+               (unsigned long)world.failed_shapes);
+    else
+        report("  collision: %s\n", ac_strerror(world_error));
+    report("  load %llu ms, cross-entry reads %lu, linear free %lu KiB, heap free %lu KiB\n",
+           osGetTime() - t0, (unsigned long)library->found, (unsigned long)(linearSpaceFree() >> 10),
+           (unsigned long)((envGetHeapSize() - mallinfo().uordblks) >> 10));
+    report_notes();
+    float cpu_max = 0, gpu_max = 0;
     consoleClear();
     int frame = 0;
     u64 last = osGetTime();
@@ -108,7 +160,7 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
         hidScanInput();
         irrstScanInput();
         u32 down = hidKeysDown(), held = hidKeysHeld();
-        if (down & KEY_B) break;
+        if ((down & KEY_B) && !walking) break;
         if (down & KEY_SELECT) {
             render_start_camera(&cam);
             walking = false;
@@ -117,7 +169,7 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
             float pos[3];
             if (walking) walking = false;
             else if (have_world && ac_world_spawn(&world, cam.x, cam.y, pos)) {
-                walker = (ac_walker){pos[0], pos[1], pos[2], 0, 1};
+                walker = (ac_walker){.x = pos[0], .y = pos[1], .z = pos[2], .grounded = 1};
                 walking = true;
                 cam.pitch = 0;
             }
@@ -150,10 +202,12 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
                 vx = (fw * cy + st * sy) / push * speed;
                 vy = (fw * sy - st * cy) / push * speed;
             }
+            /* B: jump or climb what is in front; held in the air, catches a ledge */
+            if ((down & KEY_B) || ((held & KEY_B) && !walker.grounded)) ac_walker_jump(&walker, &world, cy, sy);
             ac_walker_step(&walker, &world, vx, vy, dt);
             if (walker.z < world.min[2] - 50) { /* fell out of the cell */
                 float pos[3];
-                if (ac_world_spawn(&world, walker.x, walker.y, pos)) walker = (ac_walker){pos[0], pos[1], pos[2], 0, 1};
+                if (ac_world_spawn(&world, walker.x, walker.y, pos)) walker = (ac_walker){.x = pos[0], .y = pos[1], .z = pos[2], .grounded = 1};
             }
             cam.x = walker.x;
             cam.y = walker.y;
@@ -169,6 +223,8 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
         }
 
         render_frame(&cam);
+        if (C3D_GetProcessingTime() > cpu_max) cpu_max = C3D_GetProcessingTime();
+        if (C3D_GetDrawingTime() > gpu_max) gpu_max = C3D_GetDrawingTime();
         if (!(frame++ % 20)) {
             const render_stats *s = render_get_stats();
             printf("\x1b[1;1H%-39.39s\n\n", ac_forge_name(forge, entry));
@@ -187,15 +243,17 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
                 printf("collision unavailable          \n\n");
             printf("Circle pad: move   C-stick/Y,A,X: look\n");
             if (walking) {
-                printf("R: run   R+ZR: sprint              \n");
-                printf("x %.1f y %.1f z %.1f %s   \n", walker.x, walker.y, walker.z, walker.grounded ? "ground" : "air");
-                printf("START: free camera  B: back        \n");
+                printf("R: run  R+ZR: sprint  B: jump/climb\n");
+                printf("x %.1f y %.1f z %.1f %s    \n", walker.x, walker.y, walker.z,
+                       walker.climb_time > 0 ? "climb" : walker.grounded ? "ground" : "air");
+                printf("START: free camera  SELECT: reset  \n");
             } else {
                 printf("ZL/ZR: down/up     L/R: slow/fast  \n");
                 printf("START: walk  SELECT: reset  B: back\n");
             }
         }
     }
+    report("  worst frame: CPU %.1f ms, GPU %.1f ms\n", cpu_max, gpu_max);
     render_clear();
     if (have_world) ac_world_free(&world);
 out:
@@ -224,6 +282,7 @@ static void verify(const ac_forge *forge) {
     snprintf(text, sizeof text, "%s\n%lu checked, %lu damaged%s%.60s", i == forge->count ? "Finished." : "Cancelled.",
              (unsigned long)i, (unsigned long)bad, first_bad >= 0 ? "\nfirst: " : "",
              first_bad >= 0 ? ac_forge_name(forge, first_bad) : "");
+    report("\nverification: %s\n", text);
     message("Verification", text);
 }
 
@@ -235,6 +294,7 @@ static void browse(const char *path) {
     gfxFlushBuffers();
     if (fsio_open(&io, path)) { message("Cannot open file", path); return; }
     ac_err e = ac_forge_open(&forge, io);
+    report("\narchive %s: %s, %lu entries\n", path, e ? ac_strerror(e) : "ok", e ? 0ul : (unsigned long)forge.count);
     if (e) {
         fsio_close(&io);
         message("Cannot read archive", ac_strerror(e));
@@ -289,6 +349,10 @@ int main(void) {
         message("Fatal", "citro3d initialisation failed.");
     } else {
         scan_files();
+        mkdir("sdmc:/3ds", 0777);
+        mkdir(DATA_DIR, 0777);
+        remove(REPORT_PATH); /* one report per run */
+        report("Ac3ds report, %s\n", is_new ? "New 3DS" : "Old 3DS");
         int sel = 0;
         bool dirty = true;
         while (aptMainLoop()) {

@@ -1,3 +1,4 @@
+#include "ac_log.h"
 #include "ac_assets.h"
 #include <math.h>
 #include <stdlib.h>
@@ -324,8 +325,14 @@ static ac_err entity_body(void *ctx, const uint8_t *b, size_t n) {
             else o.mesh[k] = ac_rd32(q + 8), o.distance[k] = ac_rdf(q + 12);
         }
         free(d);
-        if (!ok) { s->unsupported++; return AC_OK; }
+        if (!ok) {
+            ac_note("visual: unreadable LODSelector (%lu bytes)", (unsigned long)rsize);
+            s->unsupported++;
+            return AC_OK;
+        }
     } else { /* cloth, particles, lights, or an id found nowhere */
+        if (!r) ac_note("visual: object id found in no entry");
+        else ac_note("visual: unsupported class %08lx", (unsigned long)r->class_hash);
         s->unsupported++;
         return AC_OK;
     }

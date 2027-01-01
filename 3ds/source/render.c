@@ -1,4 +1,5 @@
 /* citro3d renderer for static scenes. */
+#include "ac_log.h"
 #include "render.h"
 #include <citro3d.h>
 #include <math.h>
@@ -99,14 +100,23 @@ const render_stats *render_get_stats(void) { return &stats; }
 static void upload_texture(ac_pack *p, gpu_texture *g) {
     ac_pack *owner;
     const ac_resource *r = ac_pack_resolve(p, g->id, &owner);
-    if (!r || r->class_hash != ac_crc32("TextureMap")) return;
+    if (!r || r->class_hash != ac_crc32("TextureMap")) {
+        ac_note(r ? "texture: id is not a TextureMap" : "texture: id found in no entry");
+        return;
+    }
     uint32_t size = r->payload_size;
-    uint8_t *d = ac_pack_load(owner, r, NULL);
+    ac_err e = AC_OK;
+    uint8_t *d = ac_pack_load(owner, r, &e);
     ac_texture t;
     ac_tiled_info info;
-    if (d && !ac_texture_parse(d, size, &t) && !ac_texture_to_pica(&t, MAX_TEXTURE, NULL, &info) &&
-        linearSpaceFree() > LINEAR_RESERVE + 2u * info.width * info.height &&
-        C3D_TexInit(&g->tex, info.width, info.height, info.rgba4 ? GPU_RGBA4 : GPU_RGB565)) {
+    if (d) e = ac_texture_parse(d, size, &t);
+    if (d && !e) e = ac_texture_to_pica(&t, MAX_TEXTURE, NULL, &info);
+    if (!d || e)
+        ac_note("texture: %s", ac_strerror(e));
+    else if (linearSpaceFree() <= LINEAR_RESERVE + 2u * info.width * info.height ||
+             !C3D_TexInit(&g->tex, info.width, info.height, info.rgba4 ? GPU_RGBA4 : GPU_RGB565))
+        ac_note("texture: out of linear memory");
+    else {
         ac_texture_to_pica(&t, MAX_TEXTURE, g->tex.data, &info);
         C3D_TexFlush(&g->tex);
         C3D_TexSetFilter(&g->tex, GPU_LINEAR, GPU_LINEAR);
@@ -198,20 +208,27 @@ static bool upload_mesh(ac_pack *p, uint32_t id, ac_draw_mesh *m) {
 static bool load_mesh(ac_pack *p, uint32_t id) {
     ac_pack *owner;
     const ac_resource *r = ac_pack_resolve(p, id, &owner);
-    if (!r || r->class_hash != ac_crc32("Mesh")) return false;
+    if (!r) { ac_note("mesh: id found in no entry"); return false; }
+    if (r->class_hash != ac_crc32("Mesh")) { ac_note("mesh: class %08lx", (unsigned long)r->class_hash); return false; }
     uint32_t size = r->payload_size;
-    uint8_t *d = ac_pack_load(owner, r, NULL);
+    ac_err e = AC_OK;
+    uint8_t *d = ac_pack_load(owner, r, &e);
     ac_mesh m;
     ac_draw_mesh draw;
-    bool ok = false;
-    if (d && !ac_mesh_parse(d, size, &m) && m.nverts && m.nindices &&
-        !ac_mesh_batch(&m, AC_MAX_BATCH_VERTS, &draw)) {
+    if (!d) { ac_note("mesh: read failed: %s", ac_strerror(e)); return false; }
+    e = ac_mesh_parse(d, size, &m);
+    if (!e && (!m.nverts || !m.nindices)) e = AC_E_FORMAT;
+    if (!e) e = ac_mesh_batch(&m, AC_MAX_BATCH_VERTS, &draw);
+    if (e) {
+        ac_note("mesh: %s (category %lu, %lu bytes)", ac_strerror(e),
+                (unsigned long)(size >= 12 ? ac_rd32(d + 8) : 0), (unsigned long)size);
         free(d);
-        d = NULL;
-        if (draw.nindices) ok = upload_mesh(p, id, &draw);
-        ac_draw_mesh_free(&draw);
+        return false;
     }
     free(d);
+    bool ok = draw.nindices && upload_mesh(p, id, &draw);
+    if (!ok) ac_note(draw.nindices ? "mesh: out of memory on upload" : "mesh: no triangles");
+    ac_draw_mesh_free(&draw);
     return ok;
 }
 

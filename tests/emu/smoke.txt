@@ -20,6 +20,16 @@ shot 5a_walk_start
 pad 0 -32000 0 0 240
 wait 30
 shot 5b_walked
+tap B
+wait 12
+shot 5c_jump
+wait 60
+shot 5d_landed
+pad 0 -32000 0 0 60
+wait 10
+tap B
+wait 180
+shot 5e_climbed
 tap START
 tap B
 tap Y

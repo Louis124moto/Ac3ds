@@ -1,3 +1,4 @@
+#include "ac_log.h"
 #include "ac_collide.h"
 #include <math.h>
 #include <stdlib.h>
@@ -398,16 +399,22 @@ static ac_err entity_collision(void *ctx, const uint8_t *b, size_t n) {
                                   place[12 + r] * rb[4 * c + 3];
         ac_pack *owner_pack;
         const ac_resource *r = ac_pack_resolve(l->p, id, &owner_pack);
-        if (!r) { l->w->failed_shapes++; continue; }
+        if (!r) {
+            ac_note("shape: id found in no entry");
+            l->w->failed_shapes++;
+            continue;
+        }
         ac_err e;
-        uint32_t size = r->payload_size;
+        uint32_t size = r->payload_size, cls = r->class_hash;
         uint8_t *d = ac_pack_load(owner_pack, r, &e);
         if (!d) return e;
         e = ac_shape_parse(d, size, emit_world, l);
         free(d);
         if (e == AC_E_NOMEM) return e;
-        if (e) l->w->failed_shapes++;
-        else l->w->bodies++;
+        if (e) {
+            ac_note("shape: class %08lx: %s", (unsigned long)cls, ac_strerror(e));
+            l->w->failed_shapes++;
+        } else l->w->bodies++;
     }
     return AC_OK;
 }
@@ -513,6 +520,20 @@ static int support(ac_world *w, const ac_walker *p, float top, float bottom, flo
 void ac_walker_step(ac_walker *p, ac_world *w, float vx, float vy, float dt) {
     if (!(dt > 0)) return;
     if (dt > 0.1f) dt = 0.1f;
+    if (p->climb_time > 0) { /* hands first: rise, then move over the edge */
+        p->climb_t += dt;
+        float t = fminf(p->climb_t / p->climb_time, 1.0f);
+        float up = fminf(t / 0.65f, 1.0f), over = fmaxf(t - 0.65f, 0.0f) / 0.35f;
+        p->x = p->from[0] + (p->to[0] - p->from[0]) * over;
+        p->y = p->from[1] + (p->to[1] - p->from[1]) * over;
+        p->z = p->from[2] + (p->to[2] - p->from[2]) * up;
+        if (t >= 1.0f) {
+            p->x = p->to[0], p->y = p->to[1], p->z = p->to[2];
+            p->climb_time = 0;
+            p->grounded = 1;
+        }
+        return;
+    }
     float speed = sqrtf(vx * vx + vy * vy);
     float fall = fabsf(p->vz) + AC_GRAVITY * dt;
     /* sub-steps shorter than the radius, so thin walls are not crossed */
@@ -548,8 +569,8 @@ void ac_walker_step(ac_walker *p, ac_world *w, float vx, float vy, float dt) {
  * also pass the slope test and whose walls can be further apart than the capsule is wide. */
 static int can_stand(ac_world *w, float x, float y, float z) {
     float h;
-    if (support(w, &(ac_walker){x, y, z, 0, 1}, w->max[2] + 1, z + 0.05f, &h)) return 0;
-    ac_walker p = {x, y, z, 0, 1};
+    if (support(w, &(ac_walker){.x = x, .y = y, .z = z, .vz = 0, .grounded = 1}, w->max[2] + 1, z + 0.05f, &h)) return 0;
+    ac_walker p = {.x = x, .y = y, .z = z, .vz = 0, .grounded = 1};
     depenetrate(&p, w, AC_STEP_HEIGHT + AC_PLAYER_RADIUS);
     return p.x == x && p.y == y && p.z == z;
 }
@@ -572,4 +593,52 @@ int ac_world_spawn(ac_world *w, float x, float y, float pos[3]) {
             best = d, found = 1, pos[0] = c[0], pos[1] = c[1], pos[2] = c[2];
     }
     return found;
+}
+
+/* any surface over the capsule's footprint with z in (low, high) */
+static int covered(ac_world *w, float x, float y, float low, float high) {
+    static const float off[5][2] = {{0, 0}, {0.25f, 0}, {-0.25f, 0}, {0, 0.25f}, {0, -0.25f}};
+    for (int i = 0; i < 5; i++) {
+        float px = x + off[i][0], py = y + off[i][1], h;
+        tri_iter it = query_begin(w, px, px, py, py);
+        for (const ac_tri *t; (t = query_next(&it));)
+            if (vertical_hit(t, px, py, &h) && h > low && h < high) return 1;
+    }
+    return 0;
+}
+
+int ac_walker_jump(ac_walker *p, ac_world *w, float fx, float fy) {
+    if (p->climb_time > 0) return 0;
+    float len = sqrtf(fx * fx + fy * fy);
+    if (len > 1e-5f) {
+        fx /= len, fy /= len;
+        for (float d = AC_PLAYER_RADIUS + 0.1f; d <= AC_PLAYER_RADIUS + 0.75f; d += 0.15f) {
+            float h;
+            if (!ac_world_ground(w, p->x + fx * d, p->y + fy * d, p->z + AC_LEDGE_REACH, p->z + AC_STEP_HEIGHT, &h))
+                continue;
+            float tx = p->x + fx * (d + AC_PULLUP_IN - 0.1f), ty = p->y + fy * (d + AC_PULLUP_IN - 0.1f), th;
+            /* the same ledge continues where the climb ends */
+            if (!ac_world_ground(w, tx, ty, h + 0.15f, h - 0.15f, &th)) continue;
+            /* room to stand there (a solid's underside also has a walkable slope, hence the 4 m), and
+             * nothing overhead on the way up */
+            if (covered(w, tx, ty, th + 0.05f, th + 4.0f) ||
+                covered(w, p->x, p->y, p->z + AC_PLAYER_HEIGHT * 0.9f, th + AC_PLAYER_HEIGHT))
+                continue;
+            ac_walker there = {.x = tx, .y = ty, .z = th};
+            depenetrate(&there, w, AC_STEP_HEIGHT + AC_PLAYER_RADIUS);
+            if (fabsf(there.x - tx) > 0.05f || fabsf(there.y - ty) > 0.05f) continue;
+            p->from[0] = p->x, p->from[1] = p->y, p->from[2] = p->z;
+            p->to[0] = there.x, p->to[1] = there.y, p->to[2] = th;
+            p->climb_t = 0;
+            p->climb_time = th - p->z <= AC_VAULT_HEIGHT ? AC_VAULT_TIME : AC_CLIMB_TIME;
+            p->vz = 0;
+            p->grounded = 0;
+            return 1;
+        }
+    }
+    if (p->grounded) {
+        p->vz = AC_JUMP_SPEED;
+        p->grounded = 0;
+    }
+    return 0;
 }

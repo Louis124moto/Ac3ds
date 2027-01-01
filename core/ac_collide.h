@@ -16,6 +16,12 @@
 #define AC_SPEED_JOG 3.54f
 #define AC_SPEED_RUN 5.12f
 #define AC_SPEED_SPRINT 6.28f
+#define AC_LEDGE_REACH 3.0f     /* highest ledge above the feet that the standing jump reaches */
+#define AC_VAULT_HEIGHT 1.2f    /* lower ledges are mounted directly */
+#define AC_PULLUP_IN 0.5f       /* the climb ends this far inside the ledge */
+#define AC_VAULT_TIME 0.6f
+#define AC_CLIMB_TIME 2.2f      /* jump up (0.6 s) and wall pull-up (1.6 s) */
+#define AC_JUMP_SPEED 4.43f     /* not from the game: rises 1 m */
 
 typedef struct {
     float v[3][3], n[3]; /* world space, Z up; n is unit length, either winding */
@@ -49,8 +55,13 @@ ac_err ac_shape_parse(const uint8_t *d, size_t n, ac_tri_fn emit, void *ctx);
 typedef struct {
     float x, y, z, vz; /* feet */
     int grounded;
+    /* a ledge climb in progress while climb_time > 0 */
+    float climb_t, climb_time, from[3], to[3];
 } ac_walker;
 
-/* (vx, vy): wanted horizontal velocity in m/s. */
+/* Facing (fx, fy): climbs the ledge in front if one is within reach, else hops when on the ground.
+ * Calling it again while airborne catches a ledge. Returns 1 when a climb starts. */
+int ac_walker_jump(ac_walker *p, ac_world *w, float fx, float fy);
+/* (vx, vy): wanted horizontal velocity in m/s, ignored during a climb. */
 void ac_walker_step(ac_walker *p, ac_world *w, float vx, float vy, float dt);
 #endif

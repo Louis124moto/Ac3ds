@@ -7,7 +7,8 @@
 3. Fill the gaps the counters report (meshes in other entries, skinned meshes, 32-bit index meshes).
 4. Stream neighbouring cells around the camera; ETC1 textures to fit more in memory.
 5. ~~Collision and a walking player~~ done on synthetic data; check on a real cell. Then port movement
-   behaviour from the reference: acceleration, jump, ledges and climbing (needs `GuidanceSystem` edges).
+   behaviour from the reference: acceleration, targeted jumps, hanging and wall climbing (needs
+   `GuidanceSystem` edges). A plain hop and ledge mounting exist, built on collision shapes.
 
 This file tracks actual work. Items are not complete until their acceptance criteria have evidence.
 

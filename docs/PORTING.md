@@ -5,11 +5,14 @@
 A native New 3DS application (ARMv6K, libctru + citro3d) that reads the user's own AC1 `.forge`
 archives from `sdmc:/3ds/ac3ds/`, checks them, and draws the static meshes of a map cell with their
 diffuse textures, with a free camera or a first-person walking mode that collides with the cell's
-collision shapes. **It is not the game**: no character model, animation, parkour, AI, audio, video or
+collision shapes. **It is not the game**: no character model, animation, free-running, AI, audio, video or
 missions.
 
 In the viewer, START switches between free camera and walking: circle pad to walk or jog, R to run,
-R+ZR to sprint.
+R+ZR to sprint, B to jump or climb the ledge in front (hold B in the air to catch one), START to leave.
+
+Each run writes `sdmc:/3ds/ac3ds/report.txt`: what was loaded, every kind of failure with its count,
+memory and worst frame times. Send that file when reporting a problem.
 
 | Part | Code | Tested |
 |---|---|---|
@@ -28,8 +31,9 @@ from the same understanding, so it cannot reveal a misreading of the real format
 
 Taken from the reference: capsule size (0.4 m x 1.8 m), 0.37 m step, 0.58 m ground snap, 53 degree
 slope limit, walk/jog/run/sprint speeds, gravity 9.8 m/s², the collision layers the player touches and
-inactive components having no collision. **Not** the game's: the solver (a few spheres pushed out of
-triangles instead of Havok's character proxy), instant acceleration, and no jumping or climbing.
+inactive components having no collision, the 3 m reach of the standing jump and the 0.5 m the pull-up ends inside a ledge. **Not** the game's: the solver (a few spheres pushed out of
+triangles instead of Havok's character proxy), instant acceleration, a plain 1 m hop instead of targeted jumps, and ledges found from the collision
+shapes rather than the game's guidance edges (no hanging, shimmying or wall climbing).
 
 ## Decision: native reimplementation, not static recompilation
 

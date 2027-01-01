@@ -1,5 +1,6 @@
 /* Tests of the portable core. With HAVE_LZO (host) the LZO1X decoder is also compared to liblzo2. */
 #include "../core/ac_collide.h"
+#include "../core/ac_log.h"
 #include "../tools/stdio_io.h"
 #include <math.h>
 #include <stdlib.h>
@@ -71,6 +72,73 @@ static void walk(ac_walker *p, ac_world *w, float vx, float vy, float seconds) {
     for (int i = 0; i < (int)(seconds * 60); i++) ac_walker_step(p, w, vx, vy, 1.0f / 60);
 }
 
+static uint32_t note_total, note_kinds;
+static void count_note(void *ctx, const char *text, uint32_t count) {
+    (void)ctx;
+    CHECK(strlen(text) < 112);
+    note_kinds++;
+    note_total += count;
+}
+
+static void test_notes(void) {
+    ac_note_reset();
+    for (int i = 0; i < 200; i++) ac_note("kind %d", i % 60);
+    ac_note("%0200d", 1);
+    uint32_t dropped = ac_note_each(count_note, NULL);
+    CHECK(note_kinds == 48 && note_total + dropped == 201);
+    ac_note_reset();
+    note_kinds = 0;
+    CHECK(!ac_note_each(count_note, NULL) && !note_kinds);
+}
+
+static void test_climb(void) {
+    ac_world w = {0};
+    add_box(&w, -10, -30, -1, 40, 30, 0);   /* floor */
+    add_box(&w, 2, -2, 0, 5, 2, 1.0f);      /* mountable */
+    add_box(&w, 2, 4, 0, 5, 8, 2.5f);       /* climbable */
+    add_box(&w, 2, 10, 0, 5, 14, 4.0f);     /* out of reach */
+    add_box(&w, 2, 16, 0, 5, 20, 2.5f);     /* climbable, but... */
+    add_box(&w, 2, 16, 3.5f, 5, 20, 3.7f);  /* ...no room to stand on it */
+    add_box(&w, 2, 22, 2.0f, 5, 26, 2.2f);  /* platform with a roof over the start */
+    add_box(&w, -1, 22, 2.4f, 2, 26, 2.6f);
+    CHECK(ac_world_build(&w) == AC_OK);
+
+    ac_walker p = {.x = 1.4f, .y = 0, .grounded = 1};
+    CHECK(ac_walker_jump(&p, &w, 1, 0) && p.climb_time == AC_VAULT_TIME);
+    CHECK(!ac_walker_jump(&p, &w, 1, 0)); /* busy */
+    walk(&p, &w, -5, 0, 0.5f); /* the stick does nothing until the climb is over */
+    CHECK(p.x >= 1.4f && p.climb_time > 0);
+    walk(&p, &w, 0, 0, 0.2f);
+    CHECK(p.grounded && p.x > 2.2f && fabsf(p.z - 1.0f) < 1e-3f);
+    p = (ac_walker){.x = 1.4f, .y = 6, .grounded = 1};
+    CHECK(ac_walker_jump(&p, &w, 1, 0) && p.climb_time == AC_CLIMB_TIME);
+    walk(&p, &w, 0, 0, 1.0f);
+    CHECK(fabsf(p.x - 1.4f) < 1e-4f && p.z > 1.0f); /* rising along the wall */
+    walk(&p, &w, 0, 0, 1.5f);
+    CHECK(p.grounded && p.x > 2.3f && fabsf(p.z - 2.5f) < 1e-3f);
+    const float blocked[3] = {12, 18, 24};
+    for (int i = 0; i < 3; i++) {
+        p = (ac_walker){.x = 1.4f, .y = blocked[i], .grounded = 1};
+        CHECK(!ac_walker_jump(&p, &w, 1, 0) && p.vz == AC_JUMP_SPEED);
+    }
+    /* a plain hop: about 1 m, then back down; nothing to do in mid-air without a ledge */
+    p = (ac_walker){.x = 10, .grounded = 1};
+    ac_walker_jump(&p, &w, 1, 0);
+    float top = 0;
+    for (int i = 0; i < 120; i++) {
+        ac_walker_step(&p, &w, 0, 0, 1.0f / 60);
+        if (p.z > top) top = p.z;
+        if (i == 10) CHECK(!ac_walker_jump(&p, &w, 0, 0));
+    }
+    CHECK(top > 0.9f && top < 1.1f && p.grounded && fabsf(p.z) < 1e-3f);
+    /* caught while falling past it */
+    p = (ac_walker){.x = 1.4f, .y = 6, .z = 1.0f, .vz = -2};
+    CHECK(ac_walker_jump(&p, &w, 1, 0));
+    walk(&p, &w, 0, 0, 2.5f);
+    CHECK(p.grounded && fabsf(p.z - 2.5f) < 1e-3f);
+    ac_world_free(&w);
+}
+
 static void test_walker(void) {
     ac_world w = {0};
     add_box(&w, -20, -20, -1, 40, 20, 0);        /* floor, top at 0 */
@@ -82,7 +150,7 @@ static void test_walker(void) {
     CHECK(ac_world_add(&w, (const float (*)[3])ramp) == AC_OK);
     CHECK(ac_world_build(&w) == AC_OK);
 
-    ac_walker p = {0, 0, 0, 0, 1};
+    ac_walker p = {.x = 0, .y = 0, .z = 0, .vz = 0, .grounded = 1};
     walk(&p, &w, 3, 0, 1.6f);
     CHECK(p.grounded && p.x > 4.5f && fabsf(p.z - 0.3f) < 1e-3f); /* stepped up */
     walk(&p, &w, 3, 0, 1.0f);
@@ -92,23 +160,23 @@ static void test_walker(void) {
     walk(&p, &w, AC_SPEED_SPRINT, AC_SPEED_WALK, 1);
     CHECK(p.y > 1.5f && p.x < 10); /* slides along the wall */
 
-    p = (ac_walker){-4, 0, 0, 0, 1};
+    p = (ac_walker){.x = -4, .y = 0, .z = 0, .vz = 0, .grounded = 1};
     walk(&p, &w, -3, 0, 3);
     CHECK(fabsf(p.x - (-8 + AC_PLAYER_RADIUS)) < 0.02f && fabsf(p.z) < 1e-3f);
-    p = (ac_walker){-4, 6, 0, 0, 1};
+    p = (ac_walker){.x = -4, .y = 6, .z = 0, .vz = 0, .grounded = 1};
     walk(&p, &w, 0, 3, 3);
     CHECK(p.y < 8);
 
     /* a fast frame cannot cross the wall */
-    p = (ac_walker){8, -5, 0, 0, 1};
+    p = (ac_walker){.x = 8, .y = -5, .z = 0, .vz = 0, .grounded = 1};
     ac_walker_step(&p, &w, 40, 0, 0.1f);
     CHECK(p.x < 10);
     /* falling from height lands on the floor */
-    p = (ac_walker){0, -5, 30, 0, 0};
+    p = (ac_walker){.x = 0, .y = -5, .z = 30, .vz = 0, .grounded = 0};
     walk(&p, &w, 0, 0, 4);
     CHECK(p.grounded && fabsf(p.z) < 1e-3f);
     /* off the edge of the world it keeps falling, with no crash */
-    p = (ac_walker){100, 100, 0, 0, 1};
+    p = (ac_walker){.x = 100, .y = 100, .z = 0, .vz = 0, .grounded = 1};
     walk(&p, &w, 0, 0, 1);
     CHECK(!p.grounded && p.z < -3);
 
@@ -345,7 +413,7 @@ static void test_fixture(const char *path) {
     float sp[3];
     CHECK(ac_world_spawn(&w, -8, 0, sp)); /* a pillar stands there: its top or clear ground */
     CHECK(!(fabsf(sp[0] + 8) < 0.7f && fabsf(sp[1]) < 0.7f && sp[2] < 0.5f));
-    ac_walker walker = {0, 0, 2.0f, 0, 0};
+    ac_walker walker = {.x = 0, .y = 0, .z = 2.0f, .vz = 0, .grounded = 0};
     for (int i = 0; i < 120; i++) ac_walker_step(&walker, &w, 0, 0, 1.0f / 60);
     CHECK(walker.grounded && fabsf(walker.z + 1.0f) < 1e-3f);
     for (int i = 0; i < 600; i++) ac_walker_step(&walker, &w, AC_SPEED_RUN, 0, 1.0f / 60);
@@ -393,6 +461,8 @@ int main(int argc, char **argv) {
     test_lzo();
 #endif
     test_walker();
+    test_climb();
+    test_notes();
     test_shapes();
     test_wide_mesh();
     test_fixture(argc > 1 ? argv[1] : "build/fixture.forge");
