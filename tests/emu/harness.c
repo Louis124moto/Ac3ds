@@ -1,7 +1,7 @@
 /* Minimal headless libretro frontend: runs the .3dsx in the Azahar core with the software
  * renderer, replays scripted input and saves screenshots (PPM).
  *   harness core.so app.3dsx script.txt workdir
- * Script lines: wait N | tap BUTTON | hold BUTTON N | pad LX LY RX RY N | shot NAME */
+ * Script lines: wait N | tap BUTTON | hold BUTTON N | press BUTTON | release BUTTON | pad LX LY RX RY N | shot NAME */
 #include <dlfcn.h>
 #include <libretro.h>
 #include <stdarg.h>
@@ -124,6 +124,9 @@ int main(int argc, char **argv) {
             while (n--) p_retro_run();
             buttons[b] = 0;
             for (int i = 0; i < 20; i++) p_retro_run();
+        } else if (!strcmp(cmd, "press") || !strcmp(cmd, "release")) {
+            sscanf(line, "%*s %127s", arg);
+            buttons[button(arg)] = !strcmp(cmd, "press");
         } else if (!strcmp(cmd, "pad")) {
             if (sscanf(line, "%*s %d %d %d %d %d", &lx, &ly, &rx, &ry, &n) != 5) return 2;
             sticks[0][0] = (int16_t)lx, sticks[0][1] = (int16_t)ly;

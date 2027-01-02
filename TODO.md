@@ -6,9 +6,26 @@
 2. Run the 3DSX on a New 3DS with that file: note load time, memory, CPU/GPU ms, the top-edge line.
 3. Fill the gaps the counters report (meshes in other entries, skinned meshes, 32-bit index meshes).
 4. Stream neighbouring cells around the camera; ETC1 textures to fit more in memory.
-5. ~~Collision and a walking player~~ done on synthetic data; check on a real cell. Then port movement
-   behaviour from the reference: acceleration, targeted jumps, hanging and wall climbing (needs
-   `GuidanceSystem` edges). A plain hop and ledge mounting exist, built on collision shapes.
+5. Movement: see the list below.
+
+## Movement (AC1 moves; R = high profile, R+B = up, R+A = down, L = discreet)
+
+Done on synthetic data only (host, ARM11 and emulator tests):
+
+- [x] Walk, discreet walk, run, sprint, turn rates; low profile stops at edges
+- [x] Free-run: vault, jump to a landing or a hold across a gap, grab walls
+- [x] Hang (wall and free), shimmy, corners, side jump, climb hold to hold, pull up, climb down, let go
+- [x] Grab in the air, fall damage, roll or hard landing, respawn
+- [x] Third-person camera; the character is a plain placeholder capsule
+- [x] Grab edges read from `GuidanceSystem` components, else derived from collision
+
+Not done:
+
+- [ ] Check all of it on a real cell and on a New 3DS (guidance parser never saw real data)
+- [ ] Character model, skeleton and animations read from the user's own `DataPC.forge`
+- [ ] Ladders, beams, poles, ropes, wall run, hay and viewpoint dives, swimming
+- [ ] Crowd blending (needs NPCs), horse
+- [ ] Combat and assassinations (need NPCs)
 
 This file tracks actual work. Items are not complete until their acceptance criteria have evidence.
 

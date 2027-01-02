@@ -157,6 +157,15 @@ int main(int argc, char **argv) {
         RES(ID_ENTITY + 1 + i, "Entity", name);
     }
 
+    /* a climbing wall with holds every metre (unit cube scaled: centre, half extents) */
+    entity(&b, ID_ENTITY + 5000, -4, 0, 2.0f, 0.5f, 2.0f, 3.0f, ID_MESH); RES(ID_ENTITY + 5000, "Entity", "Wall");
+    for (int i = 1; i <= 5; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "Hold_%d", i);
+        entity(&b, ID_ENTITY + 5000 + i, -3.4f, 0, -1.0f + (float)i - 0.05f, 0.1f, 1.5f, 0.05f, ID_MESH);
+        RES(ID_ENTITY + 5000 + i, "Entity", name);
+    }
+
     const pack *packs[2] = {&p, &shared};
     static const char *const entry_name[2] = {"Synthetic_Test_Scene", "Synthetic_Shared"};
     buf out = {0};

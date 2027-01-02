@@ -607,6 +607,37 @@ static int covered(ac_world *w, float x, float y, float low, float high) {
     return 0;
 }
 
+int ac_world_can_stand(ac_world *w, float x, float y, float z) {
+    float h;
+    if (!ac_world_ground(w, x, y, z + 0.2f, z - 0.2f, &h)) return 0;
+    if (covered(w, x, y, h + 0.15f, h + AC_PLAYER_HEIGHT)) return 0;
+    ac_walker p = {.x = x, .y = y, .z = h, .grounded = 1};
+    depenetrate(&p, w, AC_STEP_HEIGHT + AC_PLAYER_RADIUS);
+    return fabsf(p.x - x) < 0.05f && fabsf(p.y - y) < 0.05f;
+}
+
+float ac_world_ray(ac_world *w, const float from[3], const float to[3]) {
+    float dir[3], best = 1.0f;
+    sub3(dir, to, from);
+    tri_iter it = query_begin(w, fminf(from[0], to[0]), fmaxf(from[0], to[0]), fminf(from[1], to[1]),
+                              fmaxf(from[1], to[1]));
+    for (const ac_tri *t; (t = query_next(&it));) { /* Moller-Trumbore, both windings */
+        float e1[3], e2[3], s[3];
+        sub3(e1, t->v[1], t->v[0]), sub3(e2, t->v[2], t->v[0]), sub3(s, from, t->v[0]);
+        float p[3] = {dir[1] * e2[2] - dir[2] * e2[1], dir[2] * e2[0] - dir[0] * e2[2], dir[0] * e2[1] - dir[1] * e2[0]};
+        float det = dot3(e1, p);
+        if (fabsf(det) < 1e-8f) continue;
+        float u = dot3(s, p) / det;
+        if (u < 0 || u > 1) continue;
+        float q[3] = {s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]};
+        float v = dot3(dir, q) / det;
+        if (v < 0 || u + v > 1) continue;
+        float f = dot3(e2, q) / det;
+        if (f >= 0 && f < best) best = f;
+    }
+    return best;
+}
+
 int ac_walker_jump(ac_walker *p, ac_world *w, float fx, float fy) {
     if (p->climb_time > 0) return 0;
     float len = sqrtf(fx * fx + fy * fy);

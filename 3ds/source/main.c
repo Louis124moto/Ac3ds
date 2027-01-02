@@ -1,6 +1,6 @@
 /* Ac3ds: on-console browser and viewer for the user's own Assassin's Creed `.forge` archives. */
 #include "ac_log.h"
-#include "ac_collide.h"
+#include "ac_player.h"
 #include "fsio.h"
 #include "render.h"
 #include <citro3d.h>
@@ -136,10 +136,13 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
     camera cam;
     render_start_camera(&cam);
     ac_world world;
-    ac_walker walker = {0};
+    ac_player player = {0};
+    ac_edges edges = {0};
     bool walking = false;
+    float cam_pitch = -0.25f, idle_look = 0;
     ac_err world_error = ac_world_load(&world, &pack);
     bool have_world = !world_error;
+    if (have_world && ac_edges_load(&edges, &pack, &world)) have_world = false, ac_world_free(&world);
     const render_stats *loaded = render_get_stats();
     report("  meshes %lu (%lu failed), textures %lu (%lu failed)\n", (unsigned long)loaded->meshes,
            (unsigned long)loaded->mesh_failures, (unsigned long)loaded->textures, (unsigned long)loaded->texture_failures);
@@ -148,6 +151,8 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
                (unsigned long)world.failed_shapes);
     else
         report("  collision: %s\n", ac_strerror(world_error));
+    if (have_world)
+        report("  grab edges %lu (%s)\n", (unsigned long)edges.count, edges.derived ? "derived from geometry" : "from archive");
     report("  load %llu ms, cross-entry reads %lu, linear free %lu KiB, heap free %lu KiB\n",
            osGetTime() - t0, (unsigned long)library->found, (unsigned long)(linearSpaceFree() >> 10),
            (unsigned long)((envGetHeapSize() - mallinfo().uordblks) >> 10));
@@ -164,14 +169,17 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
         if (down & KEY_SELECT) {
             render_start_camera(&cam);
             walking = false;
+            render_set_actor(0, 0, 0, 1, 0, 0);
         }
         if (down & KEY_START) {
             float pos[3];
-            if (walking) walking = false;
-            else if (have_world && ac_world_spawn(&world, cam.x, cam.y, pos)) {
-                walker = (ac_walker){.x = pos[0], .y = pos[1], .z = pos[2], .grounded = 1};
+            if (walking) {
+                walking = false;
+                render_set_actor(0, 0, 0, 1, 0, 0);
+            } else if (have_world && ac_world_spawn(&world, cam.x, cam.y, pos)) {
+                ac_player_init(&player, pos, cosf(cam.yaw), sinf(cam.yaw));
                 walking = true;
-                cam.pitch = 0;
+                cam_pitch = -0.25f;
             }
             frame = 0;
             consoleClear();
@@ -184,34 +192,53 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
         hidCircleRead(&pad);
         irrstCstickRead(&cstick);
         float lx = abs(cstick.dx) > 15 ? cstick.dx / 140.0f : 0, ly = abs(cstick.dy) > 15 ? cstick.dy / 140.0f : 0;
-        lx += ((held & KEY_A) ? 1 : 0) - ((held & KEY_Y) ? 1 : 0);
-        ly += ((held & KEY_X) ? 1 : 0);
-        cam.yaw -= lx * 2.0f * dt;
-        cam.pitch += ly * 1.5f * dt;
-        if (cam.pitch > 1.5f) cam.pitch = 1.5f;
-        if (cam.pitch < -1.5f) cam.pitch = -1.5f;
         float fw = abs(pad.dy) > 20 ? pad.dy / 156.0f : 0, st = abs(pad.dx) > 20 ? pad.dx / 156.0f : 0;
+        if (!walking) {
+            lx += ((held & KEY_A) ? 1 : 0) - ((held & KEY_Y) ? 1 : 0);
+            ly += ((held & KEY_X) ? 1 : 0);
+        }
+        cam.yaw -= lx * 2.0f * dt;
+        float *pitch = walking ? &cam_pitch : &cam.pitch;
+        *pitch += ly * 1.5f * dt;
+        if (*pitch > 1.2f) *pitch = 1.2f;
+        if (*pitch < -1.4f) *pitch = -1.4f;
         float cy = cosf(cam.yaw), sy = sinf(cam.yaw);
         if (walking) {
-            /* circle pad: walk or jog; R: run; R + ZR: sprint */
+            /* R: high profile; R+B: free-run, up; R+A: down; L: discreet walk */
+            ac_input in = {.sx = st, .sy = fw,
+                           .high = (held & KEY_R) != 0,
+                           .up = (held & KEY_B) != 0, .up_pressed = (down & KEY_B) != 0,
+                           .down = (held & KEY_A) != 0, .down_pressed = (down & KEY_A) != 0,
+                           .stealth = (held & KEY_L) != 0};
             float push = sqrtf(fw * fw + st * st);
-            float speed = (held & KEY_R) ? ((held & KEY_ZR) ? AC_SPEED_SPRINT : AC_SPEED_RUN)
-                                         : push < 0.6f ? AC_SPEED_WALK : AC_SPEED_JOG;
-            float vx = 0, vy = 0;
             if (push > 0) {
-                vx = (fw * cy + st * sy) / push * speed;
-                vy = (fw * sy - st * cy) / push * speed;
+                float k = push > 1 ? 1 / push : 1;
+                in.dx = (fw * cy + st * sy) * k;
+                in.dy = (fw * sy - st * cy) * k;
             }
-            /* B: jump or climb what is in front; held in the air, catches a ledge */
-            if ((down & KEY_B) || ((held & KEY_B) && !walker.grounded)) ac_walker_jump(&walker, &world, cy, sy);
-            ac_walker_step(&walker, &world, vx, vy, dt);
-            if (walker.z < world.min[2] - 50) { /* fell out of the cell */
-                float pos[3];
-                if (ac_world_spawn(&world, walker.x, walker.y, pos)) walker = (ac_walker){.x = pos[0], .y = pos[1], .z = pos[2], .grounded = 1};
+            ac_player_update(&player, &world, &edges, &in, dt);
+            const ac_walker *b = &player.body;
+            /* follow from behind: drift after the character when the C-stick is left alone */
+            idle_look = lx || ly ? 0 : idle_look + dt;
+            if (idle_look > 1.0f && push > 0 && fw > -0.3f && player.state != AC_ST_HANG && player.state != AC_ST_MOVE) {
+                float d = atan2f(player.fy, player.fx) - cam.yaw;
+                while (d > 3.14159265f) d -= 6.2831853f;
+                while (d < -3.14159265f) d += 6.2831853f;
+                float step = 0.8f * dt;
+                cam.yaw += d > step ? step : d < -step ? -step : d;
             }
-            cam.x = walker.x;
-            cam.y = walker.y;
-            cam.z = walker.z + AC_PLAYER_EYE;
+            /* the eye stays in front of whatever is between it and the character */
+            float look[3] = {b->x, b->y, b->z + 1.5f};
+            float cp = cosf(cam_pitch), dist = 5.5f;
+            float eye[3] = {look[0] - cosf(cam.yaw) * cp * dist, look[1] - sinf(cam.yaw) * cp * dist,
+                            look[2] - sinf(cam_pitch) * dist};
+            float t = ac_world_ray(&world, look, eye);
+            if (t < 1.0f) t = fmaxf(t - 0.35f / dist, 0.1f);
+            cam.x = look[0] + (eye[0] - look[0]) * t;
+            cam.y = look[1] + (eye[1] - look[1]) * t;
+            cam.z = look[2] + (eye[2] - look[2]) * t;
+            cam.pitch = cam_pitch;
+            render_set_actor(b->x, b->y, b->z, player.fx, player.fy, t > 0.15f);
         } else {
             float speed = ((held & KEY_R) ? 40.0f : (held & KEY_L) ? 3.0f : 12.0f) * dt;
             float cp = cosf(cam.pitch);
@@ -243,19 +270,20 @@ static void view_scene(const ac_forge *forge, ac_library *library, int entry) {
                 printf("collision unavailable          \n\n");
             printf("Circle pad: move   C-stick/Y,A,X: look\n");
             if (walking) {
-                printf("R: run  R+ZR: sprint  B: jump/climb\n");
-                printf("x %.1f y %.1f z %.1f %s    \n", walker.x, walker.y, walker.z,
-                       walker.climb_time > 0 ? "climb" : walker.grounded ? "ground" : "air");
+                printf("R: run  R+B: free-run / up\n");
+                printf("R+A: down  L: discreet  B: jump     \n");
+                printf("x %.1f y %.1f z %.1f           \n", player.body.x, player.body.y, player.body.z);
+                printf("%-14s health %3d       \n", ac_player_status(&player), player.health);
                 printf("START: free camera  SELECT: reset  \n");
             } else {
                 printf("ZL/ZR: down/up     L/R: slow/fast  \n");
-                printf("START: walk  SELECT: reset  B: back\n");
+                printf("START: play  SELECT: reset  B: back \n");
             }
         }
     }
     report("  worst frame: CPU %.1f ms, GPU %.1f ms\n", cpu_max, gpu_max);
     render_clear();
-    if (have_world) ac_world_free(&world);
+    if (have_world) ac_edges_free(&edges), ac_world_free(&world);
 out:
     render_unload();
     ac_scene_free(&scene);

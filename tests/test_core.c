@@ -1,5 +1,6 @@
 /* Tests of the portable core. With HAVE_LZO (host) the LZO1X decoder is also compared to liblzo2. */
 #include "../core/ac_collide.h"
+#include "../core/ac_player.h"
 #include "../core/ac_log.h"
 #include "../tools/stdio_io.h"
 #include <math.h>
@@ -137,6 +138,139 @@ static void test_climb(void) {
     walk(&p, &w, 0, 0, 2.5f);
     CHECK(p.grounded && fabsf(p.z - 2.5f) < 1e-3f);
     ac_world_free(&w);
+}
+
+static void play(ac_player *p, ac_world *w, const ac_edges *e, ac_input in, float seconds) {
+    for (int i = 0; i < (int)(seconds * 60); i++) {
+        ac_player_update(p, w, e, &in, 1.0f / 60);
+        in.up_pressed = in.down_pressed = 0;
+    }
+}
+
+static void test_player(void) {
+    ac_world w = {0};
+    add_box(&w, -20, -20, -1, 40, 20, 0);          /* floor */
+    add_box(&w, 4, -3, 0, 7, 3, 2.5f);             /* block with a grabbable top */
+    add_box(&w, 12, -3, 0, 13, 3, 6.0f);           /* tall wall ... */
+    for (int i = 1; i <= 5; i++)                   /* ... with holds every metre */
+        add_box(&w, 11.8f, -2, i - 0.1f, 12, 2, (float)i);
+    add_box(&w, -15, -2, 0, -12, 2, 3);            /* two roofs with a 3 m gap */
+    add_box(&w, -9, -2, 0, -6, 2, 3);
+    add_box(&w, 20, 5, 0, 23, 8, 12);              /* high tower */
+    CHECK(ac_world_build(&w) == AC_OK);
+    ac_edges e = {0};
+    CHECK(ac_edges_from_world(&e, &w) == AC_OK);
+    CHECK(e.count > 0);
+    ac_grab g;
+    float probe[3] = {4, 0, 2.5f};
+    CHECK(ac_edges_find(&e, probe, 0.3f, 2.4f, 2.6f, NULL, 0, &g) && g.n[0] < -0.9f);
+
+    ac_player p;
+    float at[3] = {2, 0, 0};
+    ac_player_init(&p, at, 1, 0);
+    /* jump to a high ledge, hang, shimmy, pull up */
+    play(&p, &w, &e, (ac_input){.dx = 1}, 1.5f);
+    CHECK(p.state == AC_ST_GROUND && p.body.x < 3.7f);
+    play(&p, &w, &e, (ac_input){.up_pressed = 1}, 1.0f);
+    CHECK(p.state == AC_ST_HANG && !p.free_hang);
+    CHECK(fabsf(p.body.z - (2.5f - AC_HANG_DROP)) < 0.05f && fabsf(p.body.x - (4 - AC_HANG_OUT)) < 0.05f);
+    float y0 = p.hand[1];
+    play(&p, &w, &e, (ac_input){.sx = 1}, 1.2f);
+    CHECK(p.state != AC_ST_AIR && p.hand[1] < y0 - 0.5f); /* facing +x, right is -y */
+    play(&p, &w, &e, (ac_input){.sx = 1}, 6.0f);          /* to the end and around the corner */
+    CHECK(p.hand[0] > 4.2f && p.normal[1] < -0.9f);
+    play(&p, &w, &e, (ac_input){0}, 1.5f);
+    play(&p, &w, &e, (ac_input){.sy = 1}, 3.0f);
+    CHECK(p.state == AC_ST_GROUND && fabsf(p.body.z - 2.5f) < 0.05f);
+
+    /* climb down: R+A at the edge, then A again to let go */
+    float top[3] = {4.6f, 0, 2.5f};
+    ac_player_init(&p, top, -1, 0);
+    play(&p, &w, &e, (ac_input){.high = 1, .down = 1, .down_pressed = 1}, 1.5f);
+    CHECK(p.state == AC_ST_HANG && p.normal[0] < -0.9f);
+    play(&p, &w, &e, (ac_input){.down_pressed = 1}, 1.5f);
+    CHECK(p.state == AC_ST_GROUND && p.body.z < 0.05f && p.health == 100);
+
+    /* climbing a tall wall hold by hold */
+    float foot[3] = {10.8f, 0, 0};
+    ac_player_init(&p, foot, 1, 0);
+    play(&p, &w, &e, (ac_input){.up_pressed = 1}, 1.0f);
+    CHECK(p.state == AC_ST_HANG && fabsf(p.hand[2] - 2) < 1.05f);
+    play(&p, &w, &e, (ac_input){.sy = 1}, 8.0f);
+    CHECK(p.state == AC_ST_GROUND && fabsf(p.body.z - 6) < 0.05f);
+
+    /* free-run over the gap; low profile stops at the edge instead */
+    float roof[3] = {-14, 0, 3};
+    ac_player_init(&p, roof, 1, 0);
+    play(&p, &w, &e, (ac_input){.dx = 1}, 3.0f);
+    CHECK(p.state == AC_ST_GROUND && p.body.z > 2.9f && p.body.x < -11.6f);
+    ac_player_init(&p, roof, 1, 0);
+    play(&p, &w, &e, (ac_input){.dx = 1, .high = 1, .up = 1}, 1.6f);
+    CHECK(p.body.z > 2.5f && p.body.x > -9.2f);
+
+    /* high profile without parkour runs off the edge and lands hard */
+    ac_player_init(&p, roof, 0, 1);
+    play(&p, &w, &e, (ac_input){.dy = 1, .high = 1}, 3.0f);
+    CHECK(p.state == AC_ST_GROUND && p.body.z < 0.05f && p.health == 100 && fabsf(p.last_fall - 3) < 0.1f);
+
+    /* falls: damage and death, then back to the last safe spot */
+    CHECK(ac_fall_damage(8) == 0 && ac_fall_damage(9) == 10 && ac_fall_damage(21) >= 100);
+    float high[3] = {21.5f, 6.5f, 12};
+    ac_player_init(&p, high, 1, 0);
+    play(&p, &w, &e, (ac_input){.dx = 1, .high = 1}, 4.0f);
+    CHECK(p.state == AC_ST_GROUND && fabsf(p.last_fall - 12) < 0.1f && p.health <= 80 && p.health >= 60);
+    ac_player_init(&p, high, 1, 0);
+    p.fall_top = 40;
+    p.state = AC_ST_AIR;
+    p.body.grounded = 0;
+    p.body.z = 12.1f;
+    play(&p, &w, &e, (ac_input){0}, 0.5f);
+    CHECK(p.state == AC_ST_DEAD);
+    play(&p, &w, &e, (ac_input){0}, 2.5f);
+    CHECK(p.state == AC_ST_GROUND && p.health == 100);
+
+    /* discreet walk */
+    float flat[3] = {0, -10, 0};
+    ac_player_init(&p, flat, 1, 0);
+    play(&p, &w, &e, (ac_input){.dx = 1, .stealth = 1}, 2.0f);
+    CHECK(p.body.x > 1.5f && p.body.x < 2.6f);
+    ac_edges_free(&e);
+    ac_world_free(&w);
+}
+
+static void test_guidance(void) {
+    uint8_t d[256];
+    size_t n = 0;
+#define B(x) d[n++] = (uint8_t)(x)
+#define W(x) do { uint32_t v_ = (x); for (int i_ = 0; i_ < 4; i_++) B(v_ >> (8 * i_)); } while (0)
+#define F(x) do { float f_ = (x); uint32_t u_; memcpy(&u_, &f_, 4); W(u_); } while (0)
+#define H(x) do { float m_ = ((x) + 163.84f) / 0.005f; uint16_t q_ = (uint16_t)(m_ + 0.5f); B(q_); B(q_ >> 8); } while (0)
+    W(1); W(ac_crc32("GuidanceSystem")); B(1); W(1);
+    W(2); W(ac_crc32("GuidanceObject")); B(1); W(1); W(0); W(1);
+    F(0); F(0); F(1); F(0); /* top */
+    F(-1); F(0); F(0); F(0); /* wall */
+    W(6); H(0); H(-1); H(2); H(0); H(1); H(2);
+    W(3); W(ac_crc32("EdgeFilter"));
+    for (int i = 0; i < 7; i++) B(0);
+    F(0); F(0); F(0); B(1);
+    float place[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 0, 1};
+    ac_edges e = {0};
+    CHECK(ac_guidance_parse(d, n, place, &e) == AC_OK && e.count == 1);
+    CHECK(e.count == 1 && fabsf(e.e[0].a[0] - 10) < 0.01f && fabsf(e.e[0].a[1] - 19) < 0.01f &&
+          fabsf(e.e[0].b[2] - 2) < 0.01f && e.e[0].n[0] < -0.99f);
+    for (size_t cut = 0; cut < n; cut++) {
+        uint8_t *c = malloc(cut ? cut : 1);
+        memcpy(c, d, cut);
+        ac_edges x = {0};
+        (void)ac_guidance_parse(c, cut, place, &x); /* ASan: no read past the end */
+        ac_edges_free(&x);
+        free(c);
+    }
+    ac_edges_free(&e);
+#undef B
+#undef W
+#undef F
+#undef H
 }
 
 static void test_walker(void) {
@@ -322,7 +456,7 @@ static void test_fixture(const char *path) {
     CHECK(idx == 0 && ac_forge_find(&f, "nope") < 0);
     CHECK(ac_forge_verify_entry(&f, 0) == AC_OK);
     CHECK(ac_pack_open(&p, &f, 0) == AC_OK);
-    CHECK(p.count == 18);
+    CHECK(p.count == 24);
     static ac_library lib;
     ac_library_init(&lib, &f);
     CHECK(ac_forge_verify_entry(&f, 1) == AC_OK);
@@ -398,7 +532,7 @@ static void test_fixture(const char *path) {
     free(d);
 
     CHECK(ac_scene_load(&s, &p) == AC_OK);
-    CHECK(s.count == 13 && s.entities == 13 && !s.unsupported && !s.without_visual);
+    CHECK(s.count == 19 && s.entities == 19 && !s.unsupported && !s.without_visual);
     if (s.count == 13) {
         CHECK(s.objects[0].m[0] == 12 && s.objects[0].m[14] == -1.5f);
         CHECK(ac_object_lod(&s.objects[2], 10) == 100);   /* through the LODSelector */
@@ -407,7 +541,7 @@ static void test_fixture(const char *path) {
     ac_scene_free(&s);
     ac_world w;
     CHECK(ac_world_load(&w, &p) == AC_OK);
-    CHECK(w.bodies == 13 && !w.failed_shapes && w.count == 13 * 12);
+    CHECK(w.bodies == 19 && !w.failed_shapes && w.count == 19 * 12);
     float z = 0;
     CHECK(ac_world_ground(&w, 0, 0, 50, -50, &z) && fabsf(z + 1.0f) < 1e-4f); /* top of the ground slab */
     float sp[3];
@@ -462,6 +596,8 @@ int main(int argc, char **argv) {
 #endif
     test_walker();
     test_climb();
+    test_player();
+    test_guidance();
     test_notes();
     test_shapes();
     test_wide_mesh();

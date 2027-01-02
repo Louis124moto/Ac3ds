@@ -45,6 +45,10 @@ ac_err ac_world_load(ac_world *w, ac_pack *p);
 void ac_world_free(ac_world *w);
 /* Highest walkable surface under (x, y) with z in [bottom, top]. */
 int ac_world_ground(ac_world *w, float x, float y, float top, float bottom, float *z);
+/* First triangle crossed by the segment: fraction in [0, 1] of the way, or 1 when clear. */
+float ac_world_ray(ac_world *w, const float from[3], const float to[3]);
+/* Whether the capsule can stand with its feet at (x, y, z): ground there and nothing overhead. */
+int ac_world_can_stand(ac_world *w, float x, float y, float z);
 /* A standing place near (x, y); returns 0 if the world has no walkable surface. */
 int ac_world_spawn(ac_world *w, float x, float y, float pos[3]);
 

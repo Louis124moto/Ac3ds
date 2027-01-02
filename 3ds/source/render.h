@@ -18,6 +18,9 @@ void render_unload(void);
 /* Blanks the top screen (menus only use the bottom one). */
 void render_clear(void);
 void render_start_camera(camera *cam);
+/* The character, as a plain placeholder capsule until models are loaded from the user's files.
+ * (x, y, z) are the feet; `visible` 0 hides it. */
+void render_set_actor(float x, float y, float z, float fx, float fy, int visible);
 void render_frame(const camera *cam);
 const render_stats *render_get_stats(void);
 #endif

@@ -4,12 +4,13 @@
 
 A native New 3DS application (ARMv6K, libctru + citro3d) that reads the user's own AC1 `.forge`
 archives from `sdmc:/3ds/ac3ds/`, checks them, and draws the static meshes of a map cell with their
-diffuse textures, with a free camera or a first-person walking mode that collides with the cell's
+diffuse textures, with a free camera or a third-person playable mode that collides with the cell's
 collision shapes. **It is not the game**: no character model, animation, free-running, AI, audio, video or
 missions.
 
-In the viewer, START switches between free camera and walking: circle pad to walk or jog, R to run,
-R+ZR to sprint, B to jump or climb the ledge in front (hold B in the air to catch one), START to leave.
+In the viewer, START switches between free camera and play. Circle pad: walk. R: high profile (run).
+R+B: free-run, climb, pull up. R+A: climb down. L: discreet walk. B: jump or grab what is in front.
+While hanging, the stick climbs and shimmies and A drops. C-stick: camera. START: leave.
 
 Each run writes `sdmc:/3ds/ac3ds/report.txt`: what was loaded, every kind of failure with its count,
 memory and worst frame times. Send that file when reporting a problem.
@@ -20,6 +21,8 @@ memory and worst frame times. Send that file when reporting a problem.
 | Static mesh, TextureMap (BC1/BC3 → RGB565/RGBA4), material chain, entity placement, LOD | `core/ac_assets.c` | synthetic archive only |
 | Skinned meshes (drawn in bind pose) and meshes over 65535 vertices (cut into u16 batches) | `core/ac_assets.c` | synthetic archive and units; emulator |
 | Collision shapes (mesh, box, hull, capsule, list), grid, walking character | `core/ac_collide.c` | unit worlds and synthetic archive; emulator walk |
+| Grab edges (`GuidanceSystem` parser, or derived from collision) | `core/ac_guide.c` | synthetic stream and worlds; never real data |
+| Movement state machine (run, free-run, hang, climb, falls) | `core/ac_player.c` | unit worlds on host and ARM11; run, jump and hang in emulator |
 | Objects stored in other entries of the same archive, found by id (index of every table of contents, built on first need) | `core/ac_forge.c` | synthetic two-entry archive; emulator |
 | Browser, verification, viewer | `3ds/source/` | Azahar emulator (software renderer) |
 
@@ -27,13 +30,13 @@ memory and worst frame times. Send that file when reporting a problem.
 MIT reference `Banned445/AC1-Movement-Rewritten`; the synthetic fixture is written by this project
 from the same understanding, so it cannot reveal a misreading of the real format.
 
-## Walking: what is faithful and what is not
+## Movement: what is faithful and what is not
 
-Taken from the reference: capsule size (0.4 m x 1.8 m), 0.37 m step, 0.58 m ground snap, 53 degree
-slope limit, walk/jog/run/sprint speeds, gravity 9.8 m/s², the collision layers the player touches and
-inactive components having no collision, the 3 m reach of the standing jump and the 0.5 m the pull-up ends inside a ledge. **Not** the game's: the solver (a few spheres pushed out of
-triangles instead of Havok's character proxy), instant acceleration, a plain 1 m hop instead of targeted jumps, and ledges found from the collision
-shapes rather than the game's guidance edges (no hanging, shimmying or wall climbing).
+From the reference: capsule size, step and snap heights, slope limit, walk/jog/run/sprint speeds, gravity,
+turn rates, hang offsets, climb and pull-up durations, free-jump reach, the fall damage table, collision
+layers. Not from the game: the state machine itself (much smaller than the original), how jump targets
+are chosen, jump arcs, the discreet-walk speed, acceleration, roll and stun durations, health
+regeneration and the camera. There are no animations: the character is a placeholder capsule.
 
 ## Decision: native reimplementation, not static recompilation
 

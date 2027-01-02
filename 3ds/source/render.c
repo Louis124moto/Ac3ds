@@ -4,6 +4,7 @@
 #include <citro3d.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #include "vshader_shbin.h"
 
 #define VIEW_DISTANCE 250.0f
@@ -43,6 +44,65 @@ static gpu_texture **textures;
 static uint32_t ntextures, cap_textures;
 static render_stats stats;
 
+/* placeholder figure: a capsule with a marker on its front, in the game's 24-byte vertex layout */
+#define SIDES 10
+#define RINGS 6
+typedef struct { int16_t p[4]; uint8_t n[4]; uint8_t skip[8]; int16_t uv[2]; } actor_vertex;
+static actor_vertex *actor_v;
+static u16 *actor_i;
+static int actor_indices, actor_visible;
+static float actor_pos[3], actor_dir[2];
+
+static actor_vertex vertex(float x, float y, float z, float nx, float ny, float nz) {
+    const float unit = 16384 * 3.81481368e-6f; /* w = 16384 */
+    actor_vertex v = {.p = {(int16_t)lrintf(x / unit), (int16_t)lrintf(y / unit), (int16_t)lrintf(z / unit), 16384},
+                      .n = {(uint8_t)lrintf((nx + 1) * 127.5f), (uint8_t)lrintf((ny + 1) * 127.5f),
+                            (uint8_t)lrintf((nz + 1) * 127.5f), 0}};
+    return v;
+}
+
+static bool build_actor(void) {
+    /* radius, height of each ring and the normal's tilt */
+    static const float ring[RINGS][3] = {{0.02f, 0.0f, -1}, {0.22f, 0.12f, -0.5f}, {0.28f, 0.45f, 0},
+                                         {0.28f, 1.35f, 0}, {0.20f, 1.65f, 0.6f}, {0.02f, 1.8f, 1}};
+    int nv = RINGS * SIDES + 4, ni = (RINGS - 1) * SIDES * 6 + 12;
+    actor_v = linearAlloc((size_t)nv * sizeof *actor_v);
+    actor_i = linearAlloc((size_t)ni * sizeof *actor_i);
+    if (!actor_v || !actor_i) return false;
+    int v = 0, n = 0;
+    for (int r = 0; r < RINGS; r++)
+        for (int k = 0; k < SIDES; k++) {
+            float a = 6.2831853f * k / SIDES, flat = sqrtf(1 - ring[r][2] * ring[r][2]);
+            actor_v[v++] = vertex(ring[r][0] * cosf(a), ring[r][0] * sinf(a), ring[r][1], flat * cosf(a),
+                                  flat * sinf(a), ring[r][2]);
+        }
+    for (int r = 0; r + 1 < RINGS; r++)
+        for (int k = 0; k < SIDES; k++) {
+            u16 a = (u16)(r * SIDES + k), b = (u16)(r * SIDES + (k + 1) % SIDES);
+            u16 c = (u16)(a + SIDES), d = (u16)(b + SIDES);
+            u16 quad[6] = {a, b, d, a, d, c};
+            memcpy(actor_i + n, quad, sizeof quad);
+            n += 6;
+        }
+    u16 base = (u16)v; /* front marker: +X is forward */
+    actor_v[v++] = vertex(0.50f, 0, 1.50f, 1, 0, 0);
+    actor_v[v++] = vertex(0.24f, -0.12f, 1.62f, 0, -1, 0);
+    actor_v[v++] = vertex(0.24f, 0.12f, 1.62f, 0, 1, 0);
+    actor_v[v++] = vertex(0.24f, 0, 1.36f, 0, 0, -1);
+    u16 tip[12] = {0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2};
+    for (int k = 0; k < 12; k++) actor_i[n++] = (u16)(base + tip[k]);
+    actor_indices = n;
+    GSPGPU_FlushDataCache(actor_v, (size_t)v * sizeof *actor_v);
+    GSPGPU_FlushDataCache(actor_i, (size_t)n * sizeof *actor_i);
+    return true;
+}
+
+void render_set_actor(float x, float y, float z, float fx, float fy, int visible) {
+    actor_pos[0] = x, actor_pos[1] = y, actor_pos[2] = z;
+    actor_dir[0] = fx, actor_dir[1] = fy;
+    actor_visible = visible;
+}
+
 int render_init(void) {
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 2)) return -1;
     target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
@@ -57,6 +117,7 @@ int render_init(void) {
     if (!C3D_TexInit(&white, 8, 8, GPU_RGB565)) return -1;
     memset(white.data, 0xFF, white.size);
     C3D_TexFlush(&white);
+    if (!build_actor()) return -1;
     return 0;
 }
 
@@ -77,6 +138,7 @@ void render_unload(void) {
     textures = NULL;
     nmeshes = cap_meshes = ntextures = cap_textures = 0;
     cur = NULL;
+    actor_visible = 0;
     memset(&stats, 0, sizeof stats);
 }
 
@@ -90,6 +152,8 @@ void render_clear(void) {
 void render_exit(void) {
     render_unload();
     C3D_TexDelete(&white);
+    linearFree(actor_v);
+    linearFree(actor_i);
     shaderProgramFree(&program);
     DVLB_Free(dvlb);
     C3D_Fini();
@@ -351,6 +415,20 @@ void render_frame(const camera *cam) {
             draws++;
         }
         stats.objects_drawn++;
+    }
+    if (actor_visible) {
+        C3D_Mtx model;
+        Mtx_Identity(&model);
+        set_row(&model.r[0], actor_dir[0], -actor_dir[1], 0, actor_pos[0]);
+        set_row(&model.r[1], actor_dir[1], actor_dir[0], 0, actor_pos[1]);
+        set_row(&model.r[2], 0, 0, 1, actor_pos[2]);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, u_model, &model);
+        C3D_BufInfo *buf = C3D_GetBufInfo();
+        BufInfo_Init(buf);
+        BufInfo_Add(buf, actor_v, sizeof *actor_v, 4, 0x2D10);
+        C3D_TexBind(0, &white);
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        C3D_DrawElements(GPU_TRIANGLES, actor_indices, C3D_UNSIGNED_SHORT, actor_i);
     }
     C3D_FrameEnd(0);
 }

@@ -16,20 +16,25 @@ shot 5_moved
 tap SELECT
 tap START
 wait 60
-shot 5a_walk_start
-pad 0 -32000 0 0 240
-wait 30
-shot 5b_walked
-tap B
-wait 12
-shot 5c_jump
+shot 5a_play_start
+pad 0 32767 0 0 90
+wait 20
+shot 5b_low_profile_edge
+press R
+press B
+pad 0 32767 0 0 40
+shot 5c_freerun
+pad 0 32767 0 0 60
+release B
+release R
+wait 120
+shot 5d_after_freerun
+tap A
+wait 90
+shot 5e_down
+pad 0 0 32000 0 20
 wait 60
-shot 5d_landed
-pad 0 -32000 0 0 60
-wait 10
-tap B
-wait 180
-shot 5e_climbed
+shot 5f_turned
 tap START
 tap B
 tap Y
